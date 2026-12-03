@@ -90,7 +90,9 @@ fn zig_target(target: &str) -> Option<&'static str> {
 fn build_cached() -> PathBuf {
     let target = std::env::var("TARGET").unwrap();
     let root = cache_root();
-    let out = root.join(format!("{}-{}", &GHOSTTY_COMMIT[..12], target));
+    // "-baseline": libraries cached before #114 were built for the build
+    // machine's CPU (AVX-512 on the PC) and must not be reused.
+    let out = root.join(format!("{}-{}-baseline", &GHOSTTY_COMMIT[..12], target));
     let lib = out.join("lib");
     let built =
         |d: &Path| d.join("libghostty-vt.a").exists() || d.join("ghostty-vt-static.lib").exists();
@@ -161,12 +163,13 @@ fn build_cached() -> PathBuf {
             "--prefix",
         ])
         .arg(&tmp_out);
-    // Zig builds for the host by default; name the target only when cross
-    // compiling.
-    if std::env::var("HOST").unwrap() != target {
-        let t = zig_target(&target).unwrap_or_else(|| panic!("no Zig target for {target}"));
-        cmd.arg(format!("-Dtarget={t}"));
-    }
+    // Always name the target and a baseline CPU. Left to itself, Zig builds
+    // for the build machine's CPU, and a release built on an AVX-512 machine
+    // then dies with an illegal instruction on CPUs without it (#114).
+    // simdutf and highway pick their SIMD kernels at run time, so baseline
+    // loses no speed.
+    let t = zig_target(&target).unwrap_or_else(|| panic!("no Zig target for {target}"));
+    cmd.arg(format!("-Dtarget={t}")).arg("-Dcpu=baseline");
     run(&mut cmd);
     // Keep only the static library: next to a dylib, the linker would take
     // the dylib, and the app would need it shipped beside it.
