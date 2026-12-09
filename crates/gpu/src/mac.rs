@@ -163,9 +163,10 @@ impl View {
     /// (wgpu's surface watches the view's layer: it must outlive it).
     pub(crate) fn remove(&self) -> Option<MainOnly> {
         let mtm = MainThreadMarker::new()?;
-        if let Some(web) = self.webview.lock().take()
-            && let Some(drew) = self.drew.lock().take()
-        {
+        // Take both out first, so no lock is held across the WebKit call.
+        let web = self.webview.lock().take();
+        let drew = self.drew.lock().take();
+        if let (Some(web), Some(drew)) = (web, drew) {
             set_draws_background(web.get(mtm), drew);
         }
         let view = self.view.lock().take()?;
