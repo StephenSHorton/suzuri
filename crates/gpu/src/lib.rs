@@ -36,6 +36,8 @@
 
 #[cfg(any(target_os = "macos", test))]
 mod boxdraw;
+#[cfg(target_os = "macos")]
+mod fonts;
 pub mod grid;
 #[cfg(target_os = "macos")]
 mod mac;
@@ -93,7 +95,7 @@ impl Out {
 pub(crate) type Report = (Arc<Out>, u64, Header);
 
 /// The page's look and cell size, in CSS pixels. Colours are RGBA.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Style {
     /// The terminal background (the theme's void): pane fills and cells on
     /// the default background.
@@ -111,6 +113,10 @@ pub struct Style {
     pub base: f32,
     /// devicePixelRatio.
     pub dpr: f32,
+    /// The face picked in Settings (a family name, as "Menlo"), or None
+    /// for the bundled Gohu. A family this Mac lacks draws as Gohu, as the
+    /// page's font list does.
+    pub face: Option<Arc<str>>,
 }
 
 /// Where a pane is on the page, in CSS pixels from the page's top left.
@@ -574,10 +580,11 @@ impl Gpu {
     /// draws every glyph again.
     pub fn style(&self, s: Style) {
         let mut st = self.sh.st.lock();
-        let regen = st
-            .style
-            .is_none_or(|o| (o.px, o.cw, o.ch, o.base, o.dpr) != (s.px, s.cw, s.ch, s.base, s.dpr));
-        if st.style == Some(s) {
+        let regen = st.style.as_ref().is_none_or(|o| {
+            (o.px, o.cw, o.ch, o.base, o.dpr) != (s.px, s.cw, s.ch, s.base, s.dpr)
+                || o.face != s.face
+        });
+        if st.style.as_ref() == Some(&s) {
             return;
         }
         st.style = Some(s);
@@ -757,6 +764,7 @@ mod tests {
             ch: 14.0,
             base: 11.0,
             dpr: 2.0,
+            face: None,
         });
         assert!(st.drawing());
     }

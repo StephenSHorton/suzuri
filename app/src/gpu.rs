@@ -339,6 +339,11 @@ pub(crate) struct StyleIn {
     ch: f32,
     base: f32,
     dpr: f32,
+    /// The face picked in Settings, and whether it is the bundled one.
+    #[serde(default)]
+    face: String,
+    #[serde(default)]
+    bundled: bool,
 }
 
 #[tauri::command]
@@ -355,6 +360,7 @@ pub(crate) fn gpu_style(webview: Webview, painters: State<'_, Painters>, style: 
             ch: s.ch,
             base: s.base,
             dpr: s.dpr,
+            face: (!s.bundled && !s.face.is_empty()).then(|| s.face.as_str().into()),
         });
     }
     #[cfg(not(feature = "gpu-paint"))]

@@ -196,7 +196,7 @@ function gpuStyle() {
   const st = styleState()
   const { cw, ch, base } = cellMetrics()
   const page = getComputedStyle(document.documentElement).getPropertyValue("--color-background-body").trim() || st.void
-  return { void: cssRgba(st.void), page: cssRgba(page), selection: cssRgba(st.selection), px: st.font[1], cw, ch, base, dpr: window.devicePixelRatio || 1 }
+  return { void: cssRgba(st.void), page: cssRgba(page), selection: cssRgba(st.selection), px: st.font[1], cw, ch, base, dpr: window.devicePixelRatio || 1, face: st.font[3] || "", bundled: !!st.font[2] }
 }
 // Each shown pane's place. A pane on a hidden tab has no box and is left
 // out. Pane bodies are watched for size changes as they come and go.
