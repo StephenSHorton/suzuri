@@ -2,17 +2,22 @@
 //! every placed pane from its grid in one pass (one instanced draw per pane,
 //! clipped to it), presents, then reports the frames it showed.
 
+use crate::grid::Grid;
 use crate::grid::{A_HIDDEN, A_SELECTED, A_STRIKE, A_UNDERLINE, DEFAULT_BG};
 use crate::mac::Target;
-use crate::{Shared, State, Style};
+use crate::{Place, Shared, State, Style};
 use ab_glyph::{Font, FontVec, PxScale, point};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-/// Atlas slots per row and rows of slots.
-const ACOLS: u32 = 64;
-const AROWS: u32 = 64;
-/// The glyph index of a solid fill.
+/// The atlas's slot pairs per row, at most, and its rows to start with.
+/// Every entry takes a pair of cell-sized slots side by side, so a wide
+/// glyph fits wherever a narrow one did and eviction is one uniform pool.
+const PAIRS: u32 = 32;
+const START_ROWS: u32 = 64;
+/// The glyph index of a solid fill; atlas indices stay below it.
 const SOLID: u32 = 0xffff;
 const WIDE: u32 = 1 << 30;
 const MAX_INSTANCES: u64 = 400_000;
@@ -102,39 +107,171 @@ impl Fonts {
     }
 }
 
-/// The glyph atlas: one slot per (char, wide), drawn the first time it is
-/// needed. Slots are the cell's size in device pixels.
+/// What [`Slots::get`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Got {
+    /// Already there.
+    Hit(u32),
+    /// A slot to draw it into.
+    New(u32),
+    /// Every slot holds something this frame uses.
+    Full,
+}
+
+/// The atlas's bookkeeping, apart from the texture: which key is in which
+/// slot, and when each slot was last used. When the slots run out, the
+/// least recently used quarter of those this frame has not used is freed
+/// in one go (one sort per batch, not a scan per miss). A slot this frame
+/// already uses is never taken: instances point at it.
+struct Slots<K> {
+    map: HashMap<K, u32>,
+    keys: Vec<Option<K>>,
+    used: Vec<u64>,
+    free: Vec<u32>,
+    cap: u32,
+    frame: u64,
+}
+
+impl<K: std::hash::Hash + Eq + Copy> Slots<K> {
+    fn new(cap: u32) -> Slots<K> {
+        Slots {
+            map: HashMap::new(),
+            keys: Vec::new(),
+            used: Vec::new(),
+            free: Vec::new(),
+            cap,
+            frame: 1,
+        }
+    }
+
+    /// Start a frame: what the last one used may now be evicted.
+    fn next_frame(&mut self) {
+        self.frame += 1;
+    }
+
+    fn get(&mut self, k: K) -> Got {
+        if let Some(&s) = self.map.get(&k) {
+            self.used[s as usize] = self.frame;
+            return Got::Hit(s);
+        }
+        let s = match self.free.pop() {
+            Some(s) => s,
+            None if (self.keys.len() as u32) < self.cap => {
+                self.keys.push(None);
+                self.used.push(0);
+                self.keys.len() as u32 - 1
+            }
+            None => {
+                if !self.evict() {
+                    return Got::Full;
+                }
+                self.free.pop().expect("evict freed a slot")
+            }
+        };
+        self.keys[s as usize] = Some(k);
+        self.used[s as usize] = self.frame;
+        self.map.insert(k, s);
+        Got::New(s)
+    }
+
+    /// Free the least recently used quarter (at least one) of the slots
+    /// this frame has not used. False when there are none.
+    fn evict(&mut self) -> bool {
+        let mut old: Vec<(u64, u32)> = (0..self.keys.len() as u32)
+            .filter(|&s| self.keys[s as usize].is_some() && self.used[s as usize] < self.frame)
+            .map(|s| (self.used[s as usize], s))
+            .collect();
+        if old.is_empty() {
+            return false;
+        }
+        let n = (self.keys.len() / 4).clamp(1, old.len());
+        if n < old.len() {
+            old.select_nth_unstable(n - 1);
+        }
+        for &(_, s) in &old[..n] {
+            if let Some(k) = self.keys[s as usize].take() {
+                self.map.remove(&k);
+            }
+            self.free.push(s);
+        }
+        true
+    }
+
+    /// Room for more slots (the atlas grew).
+    fn grow(&mut self, cap: u32) {
+        self.cap = self.cap.max(cap);
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// The glyph atlas: one entry per (char, wide), drawn the first time it is
+/// needed, in a pair of cell-sized slots. It starts small, grows (keeping
+/// what it holds) when a single frame needs more than it has, up to the
+/// device's texture limit, and otherwise evicts what has gone unused.
 struct Atlas {
     tex: wgpu::Texture,
     view: wgpu::TextureView,
     slot: (u32, u32),
     px: f32,
     base: f32,
-    map: HashMap<(char, bool), u32>,
-    next: u32,
+    slots: Slots<(char, bool)>,
+    /// Pairs per row (the shader's columns are twice this), rows now, and
+    /// the most rows the device and the 16-bit glyph index allow.
+    pairs: u32,
+    rows: u32,
+    max_rows: u32,
     generation: u64,
+    /// Bumped whenever the texture is replaced (the bind group must be).
+    version: u64,
+}
+
+/// How an atlas fits the device: slot size, pairs per row, rows to start
+/// with and the most rows. Pure, for the tests.
+fn atlas_shape(slot: (u32, u32), max_dim: u32) -> ((u32, u32), u32, u32, u32) {
+    let max_dim = max_dim.max(2);
+    let slot = (slot.0.clamp(1, max_dim / 2), slot.1.clamp(1, max_dim));
+    let pairs = (max_dim / (2 * slot.0)).clamp(1, PAIRS);
+    // Every index (row * cols + col) stays below SOLID.
+    let max_rows = (max_dim / slot.1).min(SOLID / (2 * pairs)).max(1);
+    (slot, pairs, START_ROWS.min(max_rows), max_rows)
+}
+
+fn atlas_texture(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("rsz-gpu glyphs"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
 }
 
 impl Atlas {
-    fn new(device: &wgpu::Device, st: &Style, generation: u64) -> Atlas {
-        let slot = (
+    fn new(
+        device: &wgpu::Device,
+        st: &Style,
+        generation: u64,
+        max_dim: u32,
+        version: u64,
+    ) -> Atlas {
+        let want = (
             (st.cw * st.dpr).ceil().max(1.0) as u32,
             (st.ch * st.dpr).ceil().max(1.0) as u32,
         );
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("rsz-gpu glyphs"),
-            size: wgpu::Extent3d {
-                width: ACOLS * slot.0,
-                height: AROWS * slot.1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let (slot, pairs, rows, max_rows) = atlas_shape(want, max_dim);
+        let tex = atlas_texture(device, 2 * pairs * slot.0, rows * slot.1);
         let view = tex.create_view(&Default::default());
         Atlas {
             tex,
@@ -142,31 +279,81 @@ impl Atlas {
             slot,
             px: st.px * st.dpr,
             base: (st.base * st.dpr).round(),
-            map: HashMap::new(),
-            next: 0,
+            slots: Slots::new(pairs * rows),
+            pairs,
+            rows,
+            max_rows,
             generation,
+            version,
         }
     }
 
-    fn full(&self) -> bool {
-        self.next + 2 >= ACOLS * AROWS
+    /// The shader's columns of cell-sized slots.
+    fn cols(&self) -> u32 {
+        2 * self.pairs
     }
 
-    /// c's slot, drawn into the atlas the first time. None when it is full.
-    fn get(&mut self, c: char, wide: bool, fonts: &mut Fonts, queue: &wgpu::Queue) -> Option<u32> {
-        if let Some(s) = self.map.get(&(c, wide)) {
-            return Some(*s);
+    /// The shader's index of entry e: its left slot.
+    fn index(&self, e: u32) -> u32 {
+        (e / self.pairs) * self.cols() + 2 * (e % self.pairs)
+    }
+
+    /// Double the rows, keeping every entry where it is (indices count
+    /// along rows, so they stay valid). False at the device's limit.
+    fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let rows = (self.rows * 2).min(self.max_rows);
+        if rows <= self.rows {
+            return false;
         }
-        if wide && self.next % ACOLS == ACOLS - 1 {
-            self.next += 1;
-        }
-        if self.full() {
-            return None;
-        }
-        let slot = self.next;
-        self.next += if wide { 2 } else { 1 };
+        let w = self.cols() * self.slot.0;
+        let tex = atlas_texture(device, w, rows * self.slot.1);
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_texture(
+            self.tex.as_image_copy(),
+            tex.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: self.rows * self.slot.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        // Glyphs written to the old texture so far land before the copy;
+        // later ones go to the new texture after it.
+        queue.submit(Some(enc.finish()));
+        self.view = tex.create_view(&Default::default());
+        self.tex = tex;
+        self.rows = rows;
+        self.slots.grow(self.pairs * rows);
+        self.version += 1;
+        true
+    }
+
+    /// c's shader index, drawn into the atlas the first time. None only
+    /// when one frame needs more glyphs than the largest atlas holds.
+    fn get(
+        &mut self,
+        c: char,
+        wide: bool,
+        fonts: &mut Fonts,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<u32> {
+        let e = loop {
+            match self.slots.get((c, wide)) {
+                Got::Hit(e) => return Some(self.index(e)),
+                Got::New(e) => break e,
+                Got::Full => {
+                    if !self.grow(device, queue) {
+                        return None;
+                    }
+                }
+            }
+        };
+        let i = self.index(e);
         let (sw, sh) = self.slot;
-        let w = sw * if wide { 2 } else { 1 };
+        // Always the pair, so a narrow glyph clears what a wide one left.
+        let w = 2 * sw;
+        let draw_w = if wide { w } else { sw };
         let font = fonts.for_char(c);
         let mut out = vec![0u8; (w * sh) as usize];
         // px is the em size; ab_glyph scales by ascent - descent.
@@ -181,13 +368,13 @@ impl Atlas {
             // centred in its two cells.
             let top = self.base as i32 + b.min.y.floor() as i32;
             let left = if wide {
-                ((w as f32 - b.width()) / 2.0).max(0.0) as i32
+                ((draw_w as f32 - b.width()) / 2.0).max(0.0) as i32
             } else {
                 (b.min.x.floor() as i32).max(0)
             };
             g.draw(|x, y, v| {
                 let (cx, cy) = (x as i32 + left, y as i32 + top);
-                if cx < 0 || cy < 0 || cx >= w as i32 || cy >= sh as i32 {
+                if cx < 0 || cy < 0 || cx >= draw_w as i32 || cy >= sh as i32 {
                     return;
                 }
                 out[(cy as u32 * w + cx as u32) as usize] = (v.clamp(0.0, 1.0) * 255.0) as u8;
@@ -198,8 +385,8 @@ impl Atlas {
                 texture: &self.tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d {
-                    x: (slot % ACOLS) * sw,
-                    y: (slot / ACOLS) * sh,
+                    x: (i % self.cols()) * sw,
+                    y: (i / self.cols()) * sh,
                     z: 0,
                 },
                 aspect: wgpu::TextureAspect::All,
@@ -216,8 +403,7 @@ impl Atlas {
                 depth_or_array_layers: 1,
             },
         );
-        self.map.insert((c, wide), slot);
-        Some(slot)
+        Some(i)
     }
 }
 
@@ -227,32 +413,77 @@ struct Span {
     range: std::ops::Range<u32>,
 }
 
-/// Build every placed pane's instances. False when the atlas filled up
-/// part way (the caller starts a fresh atlas and builds again).
+/// A placed pane as the render thread last copied it, so it can build
+/// without the painter's lock.
+struct Snap {
+    place: Place,
+    /// The pane's ticket when grid was copied.
+    ticket: u64,
+    grid: Grid,
+}
+
+/// The placed panes, copied out of the state. Only grids that changed since
+/// the last copy are copied again, so the lock is held for about one copy
+/// of what changed.
+#[derive(Default)]
+struct Snaps {
+    by_id: HashMap<u32, Snap>,
+    /// Placed panes in id order (the draw order).
+    order: Vec<u32>,
+}
+
+impl Snaps {
+    fn take(&mut self, st: &State) {
+        self.by_id
+            .retain(|id, _| st.panes.get(id).is_some_and(|p| p.place.is_some()));
+        self.order.clear();
+        for (id, p) in &st.panes {
+            let Some(place) = p.place else { continue };
+            self.order.push(*id);
+            let s = self.by_id.entry(*id).or_insert_with(|| Snap {
+                place,
+                ticket: u64::MAX,
+                grid: Grid::default(),
+            });
+            s.place = place;
+            if s.ticket != p.ticket {
+                s.grid.copy_from(&p.grid);
+                s.ticket = p.ticket;
+            }
+        }
+        self.order.sort_unstable();
+    }
+}
+
+/// Build every placed pane's instances for a surface of `size` with the
+/// page's top at `top`. A glyph the atlas cannot hold is left out; the rest
+/// of the frame still draws. Returns how many were left out.
+#[allow(clippy::too_many_arguments)]
 fn build(
-    st: &State,
+    snaps: &Snaps,
     s: &Style,
+    size: (u32, u32),
+    top: f32,
     atlas: &mut Atlas,
     fonts: &mut Fonts,
+    device: &wgpu::Device,
     queue: &wgpu::Queue,
     out: &mut Vec<Inst>,
     spans: &mut Vec<Span>,
-) -> bool {
+) -> usize {
     out.clear();
     spans.clear();
     let d = s.dpr;
-    let (sw, sh) = (st.size.0 as f32, st.size.1 as f32);
-    let top = st.top;
+    let (sw, sh) = (size.0 as f32, size.1 as f32);
+    let mut missed = 0;
     let (cw, ch) = (s.cw * d, s.ch * d);
     let (slot_w, slot_h) = (atlas.slot.0 as f32, atlas.slot.1 as f32);
     let line = d.round().max(1.0);
     let void = rgba(s.void);
     let selection = rgba(s.selection);
-    let mut ids: Vec<&u32> = st.panes.keys().collect();
-    ids.sort();
-    for id in ids {
-        let p = &st.panes[id];
-        let Some(pl) = p.place else { continue };
+    for id in &snaps.order {
+        let p = &snaps.by_id[id];
+        let pl = p.place;
         let [fx, fy, fw, fh] = pl.fill;
         let (x0, y0) = ((fx * d).round(), (fy * d + top).round());
         let (x1, y1) = (
@@ -322,8 +553,9 @@ fn build(
                 let ch_ = char::from_u32(c.cp).unwrap_or('\u{fffd}');
                 let wide = row.get(x + 1).is_some_and(|n| n.cp == 0)
                     || g.cluster(x as u16, y).is_some_and(|(w, _)| w == 2);
-                let Some(slot) = atlas.get(ch_, wide, fonts, queue) else {
-                    return false;
+                let Some(slot) = atlas.get(ch_, wide, fonts, device, queue) else {
+                    missed += 1;
+                    continue;
                 };
                 let span = if wide { 2.0 } else { 1.0 };
                 out.push(Inst {
@@ -359,7 +591,123 @@ fn build(
             range: start..out.len() as u32,
         });
     }
-    true
+    missed
+}
+
+/// How getting a drawable failed, as far as the retry policy cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Acquire {
+    Timeout,
+    Outdated,
+    Lost,
+    OutOfMemory,
+    Other,
+}
+
+impl From<wgpu::SurfaceError> for Acquire {
+    fn from(e: wgpu::SurfaceError) -> Acquire {
+        match e {
+            wgpu::SurfaceError::Timeout => Acquire::Timeout,
+            wgpu::SurfaceError::Outdated => Acquire::Outdated,
+            wgpu::SurfaceError::Lost => Acquire::Lost,
+            wgpu::SurfaceError::OutOfMemory => Acquire::OutOfMemory,
+            wgpu::SurfaceError::Other => Acquire::Other,
+        }
+    }
+}
+
+/// What to do after a drawable was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Next {
+    /// Try again after `after`: configure the surface again first if
+    /// `reconfigure`, and report every waiting frame unpainted first if
+    /// `release` (so no pane is held back while the display refuses).
+    Retry {
+        reconfigure: bool,
+        release: bool,
+        after: Duration,
+    },
+    /// Give up: the painter has failed.
+    Fail(String),
+}
+
+/// Refusals in a row (not counting timeouts) before the painter gives up.
+const MAX_STREAK: u32 = 8;
+
+/// The retry policy for drawables, apart from wgpu so it can be tested.
+///
+/// - Outdated, Lost, Other: the surface needs configuring again. The first
+///   is retried at once; later ones in a row also release waiting frames
+///   and back off (4 ms, doubling, to 250 ms); past MAX_STREAK in a row the
+///   painter fails.
+/// - Timeout: no drawable came in time, which a covered or minimized
+///   window does for as long as it stays so. Waiting frames are released
+///   and it backs off, but it never fails the painter: a window that cannot
+///   be seen is not a broken GPU.
+/// - OutOfMemory: fails at once.
+#[derive(Debug, Default)]
+struct Retry {
+    streak: u32,
+    timeouts: u32,
+}
+
+fn backoff(n: u32) -> Duration {
+    Duration::from_millis((4u64 << n.saturating_sub(1).min(6)).min(250))
+}
+
+impl Retry {
+    fn ok(&mut self) {
+        *self = Retry::default();
+    }
+
+    fn failed(&mut self, e: Acquire) -> Next {
+        match e {
+            Acquire::OutOfMemory => Next::Fail("no memory for the display's drawables".into()),
+            Acquire::Timeout => {
+                self.timeouts += 1;
+                Next::Retry {
+                    reconfigure: false,
+                    release: true,
+                    after: backoff(self.timeouts),
+                }
+            }
+            Acquire::Outdated | Acquire::Lost | Acquire::Other => {
+                self.streak += 1;
+                if self.streak > MAX_STREAK {
+                    return Next::Fail(format!(
+                        "the display refused {} drawables in a row (last: {e:?})",
+                        self.streak
+                    ));
+                }
+                let first = self.streak == 1;
+                Next::Retry {
+                    reconfigure: true,
+                    release: !first,
+                    after: if first {
+                        Duration::ZERO
+                    } else {
+                        backoff(self.streak - 1)
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// The surface size to configure for a view of `want` device pixels: no
+/// side past the device's limit (a wider window draws its left part).
+fn surface_size(want: (u32, u32), max_dim: u32) -> (u32, u32) {
+    (want.0.min(max_dim), want.1.min(max_dim))
+}
+
+/// The first GPU error since the last look, from wgpu's error callbacks.
+type Errors = Arc<Mutex<Option<String>>>;
+
+fn check(errors: &Errors) -> Result<(), String> {
+    match errors.lock().take() {
+        Some(e) => Err(format!("GPU error: {e}")),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<(), String> {
@@ -379,11 +727,28 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
         force_fallback_adapter: false,
     }))
     .map_err(|e| e.to_string())?;
+    // The adapter's own limits, not wgpu's portable defaults: a window
+    // wider than 8192 device pixels is common on a big display, and Apple
+    // GPUs take 16384.
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("rsz-gpu"),
+        required_limits: adapter.limits(),
         ..Default::default()
     }))
     .map_err(|e| e.to_string())?;
+    // wgpu's default for an error nobody captured is to panic. Note it
+    // instead; the render thread looks after each step that can raise one
+    // and fails the painter (the page paints again) rather than dying.
+    let errors: Errors = Arc::new(Mutex::new(None));
+    let e = Arc::clone(&errors);
+    device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
+        e.lock().get_or_insert_with(|| err.to_string());
+    }));
+    let e = Arc::clone(&errors);
+    device.set_device_lost_callback(move |why, msg| {
+        e.lock()
+            .get_or_insert_with(|| format!("the device was lost ({why:?}): {msg}"));
+    });
     let caps = surface.get_capabilities(&adapter);
     // Not sRGB: colours blend as the canvas's do.
     let format = caps
@@ -391,7 +756,8 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
         .iter()
         .copied()
         .find(|f| !f.is_srgb())
-        .unwrap_or(caps.formats[0]);
+        .or(caps.formats.first().copied())
+        .ok_or("the surface offers no formats")?;
     let fonts = Fonts::new(&font)?;
     std::thread::Builder::new()
         .name("rsz-gpu".into())
@@ -403,33 +769,38 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
                 fn pthread_set_qos_class_self_np(qos: u32, rel: i32) -> i32;
             }
             unsafe { pthread_set_qos_class_self_np(0x21, 0) };
-            let fail = Arc::clone(&sh);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(sh, surface, device, queue, format, fonts)
+                run(&sh, surface, device, queue, format, fonts, &errors)
             }));
-            // Should the thread die, no pane may be left waiting on an ack,
-            // and the app must hear of it.
-            if let Err(p) = r {
-                let msg = p
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| p.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown".into());
-                fail.fail(format!("the render thread panicked: {msg}"));
-            }
+            // However the thread ends short of a close, no pane may be left
+            // waiting on an ack, and the app must hear of it.
+            let why = match r {
+                Ok(Ok(())) => return,
+                Ok(Err(why)) => why,
+                Err(p) => {
+                    let msg = p
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| p.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown".into());
+                    format!("the render thread panicked: {msg}")
+                }
+            };
+            sh.fail(why);
         })
         .map_err(|e| e.to_string())?;
     Ok(())
 }
 
 fn run(
-    sh: Arc<Shared>,
+    sh: &Shared,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     format: wgpu::TextureFormat,
     mut fonts: Fonts,
-) {
+    errors: &Errors,
+) -> Result<(), String> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("rsz-gpu"),
         source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
@@ -513,23 +884,30 @@ fn run(
         cache: None,
     });
 
+    check(errors)?;
+    let max_dim = device.limits().max_texture_dimension_2d;
     let mut configured = (0u32, 0u32);
+    let mut retry = Retry::default();
+    let mut snaps = Snaps::default();
     let mut atlas: Option<Atlas> = None;
-    let mut bind: Option<wgpu::BindGroup> = None;
+    let mut atlas_version = 0u64;
+    let mut bind: Option<(u64, wgpu::BindGroup)> = None;
     let mut insts: Vec<Inst> = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
     loop {
-        // Wait for something to draw.
-        let size = {
+        // Wait for something to draw. The size read here is the one this
+        // frame configures, builds and clips with.
+        let (want, top) = {
             let mut st = sh.st.lock();
             while !(st.closed || st.failed.is_some() || st.dirty && st.drawing()) {
                 sh.wake.wait(&mut st);
             }
             if st.closed || st.failed.is_some() {
-                return;
+                return Ok(());
             }
-            st.size
+            (st.size, st.top)
         };
+        let size = surface_size(want, max_dim);
         if size != configured {
             surface.configure(
                 &device,
@@ -544,52 +922,100 @@ fn run(
                     desired_maximum_frame_latency: 1,
                 },
             );
+            check(errors)?;
             configured = size;
         }
         // The drawable first, then the state: whatever arrived while this
         // waited for the display still makes this frame.
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let frame = match surface.get_current_texture() {
-            Ok(f) => f,
-            Err(_) => {
-                configured = (0, 0);
-                continue;
+            Ok(f) => {
+                retry.ok();
+                f
+            }
+            Err(e) => {
+                let kind = Acquire::from(e);
+                if crate::tracing() {
+                    crate::trace(format_args!(
+                        "{:.1} acquire failed {kind:?}",
+                        crate::now_ms()
+                    ));
+                }
+                match retry.failed(kind) {
+                    Next::Fail(why) => return Err(why),
+                    Next::Retry {
+                        reconfigure,
+                        release,
+                        after,
+                    } => {
+                        if reconfigure {
+                            configured = (0, 0);
+                        }
+                        if release {
+                            let done = {
+                                let mut st = sh.st.lock();
+                                st.since = None;
+                                st.take_pending()
+                            };
+                            crate::report(done);
+                        }
+                        // Frames keep waking the painter; wait out the
+                        // whole backoff unless the window closes.
+                        let until = Instant::now() + after;
+                        let mut st = sh.st.lock();
+                        while !(st.closed || st.failed.is_some()) && Instant::now() < until {
+                            sh.wake.wait_until(&mut st, until);
+                        }
+                        continue;
+                    }
+                }
             }
         };
-        let t1 = std::time::Instant::now();
-        let (done, page, n, since) = {
+        let t1 = Instant::now();
+        // Under the lock only copy: the changed grids, the frames to report
+        // and the look. Fonts, glyphs and the GPU are all after it.
+        let (done, style, generation, since) = {
             let mut st = sh.st.lock();
+            if st.closed || st.failed.is_some() {
+                return Ok(());
+            }
             let Some(style) = st.style else { continue };
-            if atlas.as_ref().is_none_or(|a| a.generation != st.style_gen) {
-                atlas = Some(Atlas::new(&device, &style, st.style_gen));
-                bind = None;
-            }
-            let a = atlas.as_mut().unwrap();
-            if !build(&st, &style, a, &mut fonts, &queue, &mut insts, &mut spans) {
-                // The atlas is full: start a fresh one and build again.
-                *a = Atlas::new(&device, &style, st.style_gen);
-                bind = None;
-                build(&st, &style, a, &mut fonts, &queue, &mut insts, &mut spans);
-            }
-            st.dirty = false;
-            let a = atlas.as_ref().unwrap();
-            queue.write_buffer(
-                &ubuf,
-                0,
-                bytemuck::bytes_of(&Uni {
-                    screen: [st.size.0 as f32, st.size.1 as f32],
-                    slot: [a.slot.0 as f32, a.slot.1 as f32],
-                    atlas: [(ACOLS * a.slot.0) as f32, (AROWS * a.slot.1) as f32],
-                    cols: ACOLS as f32,
-                    _p: 0.0,
-                }),
-            );
-            (st.take_pending(), style.page, insts.len(), st.since.take())
+            snaps.take(&st);
+            // A resize since the size above draws again at the new one.
+            st.dirty = st.size != want;
+            (st.take_pending(), style, st.style_gen, st.since.take())
         };
-        let t2 = std::time::Instant::now();
-        if bind.is_none() {
-            let a = atlas.as_ref().unwrap();
-            bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let t2 = Instant::now();
+        if atlas.as_ref().is_none_or(|a| a.generation != generation) {
+            atlas_version += 1;
+            atlas = Some(Atlas::new(
+                &device,
+                &style,
+                generation,
+                max_dim,
+                atlas_version,
+            ));
+        }
+        let a = atlas.as_mut().expect("atlas made above");
+        a.slots.next_frame();
+        let missed = build(
+            &snaps, &style, size, top, a, &mut fonts, &device, &queue, &mut insts, &mut spans,
+        );
+        atlas_version = a.version;
+        let n = insts.len();
+        queue.write_buffer(
+            &ubuf,
+            0,
+            bytemuck::bytes_of(&Uni {
+                screen: [size.0 as f32, size.1 as f32],
+                slot: [a.slot.0 as f32, a.slot.1 as f32],
+                atlas: [(a.cols() * a.slot.0) as f32, (a.rows * a.slot.1) as f32],
+                cols: a.cols() as f32,
+                _p: 0.0,
+            }),
+        );
+        if bind.as_ref().is_none_or(|(v, _)| *v != a.version) {
+            let g = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &bgl,
                 entries: &[
@@ -606,8 +1032,10 @@ fn run(
                         resource: wgpu::BindingResource::Sampler(&sampler),
                     },
                 ],
-            }));
+            });
+            bind = Some((a.version, g));
         }
+        let glyphs = a.slots.len();
         if n > 0 {
             queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&insts[..n]));
         }
@@ -615,6 +1043,7 @@ fn run(
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let c = |v: u8| v as f64 / 255.0;
+            let page = style.page;
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -636,12 +1065,12 @@ fn run(
                 occlusion_query_set: None,
             });
             rp.set_pipeline(&pipe);
-            rp.set_bind_group(0, bind.as_ref().unwrap(), &[]);
+            rp.set_bind_group(0, bind.as_ref().map(|(_, g)| g), &[]);
             rp.set_vertex_buffer(0, ibuf.slice(..));
             for s in &spans {
                 let (x, y, w, h) = s.clip;
-                let w = w.min(configured.0.saturating_sub(x));
-                let h = h.min(configured.1.saturating_sub(y));
+                let w = w.min(size.0.saturating_sub(x));
+                let h = h.min(size.1.saturating_sub(y));
                 if w == 0 || h == 0 || s.range.is_empty() {
                     continue;
                 }
@@ -650,21 +1079,201 @@ fn run(
             }
         }
         queue.submit(Some(enc.finish()));
+        let suboptimal = frame.suboptimal;
         frame.present();
-        let t3 = std::time::Instant::now();
+        check(errors)?;
+        if suboptimal {
+            configured = (0, 0);
+        }
+        let t3 = Instant::now();
         let frames = done.len();
         crate::report(done);
         if crate::tracing() {
-            let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
+            let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
             crate::trace(format_args!(
-                "{:.1} frame acquire={:.2} build={:.2} present={:.2} report={:.2} insts={n} frames={frames} age={:.2}",
+                "{:.1} frame acquire={:.2} copy={:.2} build+present={:.2} report={:.2} insts={n} glyphs={glyphs} missed={missed} frames={frames} age={:.2}",
                 crate::now_ms(),
                 ms(t0, t1),
                 ms(t1, t2),
                 ms(t2, t3),
-                ms(t3, std::time::Instant::now()),
+                ms(t3, Instant::now()),
                 since.map_or(-1.0, |s| ms(s, t3)),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill(s: &mut Slots<u32>, keys: std::ops::Range<u32>) {
+        for k in keys {
+            assert!(matches!(s.get(k), Got::New(_)), "key {k}");
+        }
+    }
+
+    #[test]
+    fn slots_hit_what_they_hold() {
+        let mut s = Slots::new(4);
+        let Got::New(a) = s.get(10) else { panic!() };
+        assert_eq!(s.get(10), Got::Hit(a));
+        let Got::New(b) = s.get(11) else { panic!() };
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn slots_evict_the_least_recently_used() {
+        let mut s = Slots::new(8);
+        fill(&mut s, 0..8);
+        // Frame 2 uses keys 4..8 again; 0..4 are older.
+        s.next_frame();
+        for k in 4..8 {
+            assert!(matches!(s.get(k), Got::Hit(_)));
+        }
+        s.next_frame();
+        // Full: a quarter (2) of the oldest go, the newest stay.
+        assert!(matches!(s.get(100), Got::New(_)));
+        assert_eq!(s.len(), 7);
+        for k in 4..8 {
+            assert!(matches!(s.get(k), Got::Hit(_)), "key {k} was evicted");
+        }
+        let held = (0..4).filter(|k| s.map.contains_key(k)).count();
+        assert_eq!(held, 2);
+        // The freed slot is reused without another eviction.
+        assert!(matches!(s.get(101), Got::New(_)));
+        assert_eq!(s.len(), 8);
+    }
+
+    #[test]
+    fn slots_never_evict_what_this_frame_uses() {
+        let mut s = Slots::new(4);
+        fill(&mut s, 0..4);
+        assert_eq!(s.get(9), Got::Full);
+        // Nothing was lost by the miss.
+        for k in 0..4 {
+            assert!(matches!(s.get(k), Got::Hit(_)));
+        }
+        // Grown, it goes on, and earlier slots keep their numbers.
+        let before: Vec<u32> = (0..4).map(|k| s.map[&k]).collect();
+        s.grow(8);
+        fill(&mut s, 9..13);
+        assert_eq!(s.get(13), Got::Full);
+        let after: Vec<u32> = (0..4).map(|k| s.map[&k]).collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn slots_only_evict_slots_unused_this_frame() {
+        let mut s = Slots::new(4);
+        fill(&mut s, 0..4);
+        s.next_frame();
+        // This frame touches 0, 1 and 2; only 3 may go.
+        for k in 0..3 {
+            s.get(k);
+        }
+        assert!(matches!(s.get(50), Got::New(_)));
+        assert!(!s.map.contains_key(&3));
+        assert_eq!(s.get(51), Got::Full);
+    }
+
+    #[test]
+    fn atlas_fits_the_device() {
+        // A normal cell at 2x: the usual shape.
+        let (slot, pairs, rows, max_rows) = atlas_shape((16, 34), 16384);
+        assert_eq!((slot, pairs, rows), ((16, 34), PAIRS, START_ROWS));
+        assert!(max_rows * 2 * pairs <= SOLID);
+        assert!(max_rows * slot.1 <= 16384);
+        // A huge font: fewer pairs and rows, never past the limit.
+        let (slot, pairs, rows, max_rows) = atlas_shape((300, 600), 8192);
+        assert!(2 * pairs * slot.0 <= 8192);
+        assert!(rows * slot.1 <= 8192 && max_rows * slot.1 <= 8192);
+        assert!(rows >= 1 && pairs >= 1);
+        // A cell bigger than the limit is clamped, not refused.
+        let (slot, pairs, _, max_rows) = atlas_shape((9000, 20000), 8192);
+        assert!(2 * pairs * slot.0 <= 8192 && max_rows * slot.1 <= 8192);
+        // Every index stays below SOLID at the most rows.
+        let (_, pairs, _, max_rows) = atlas_shape((1, 1), 16384);
+        let last = (max_rows - 1) * 2 * pairs + 2 * (pairs - 1);
+        assert!(last + 1 < SOLID);
+    }
+
+    #[test]
+    fn the_surface_never_passes_the_limit() {
+        assert_eq!(surface_size((9000, 3000), 8192), (8192, 3000));
+        assert_eq!(surface_size((20000, 20000), 16384), (16384, 16384));
+        assert_eq!(surface_size((800, 600), 16384), (800, 600));
+    }
+
+    #[test]
+    fn an_outdated_surface_is_reconfigured_at_once_then_backs_off() {
+        let mut r = Retry::default();
+        assert_eq!(
+            r.failed(Acquire::Outdated),
+            Next::Retry {
+                reconfigure: true,
+                release: false,
+                after: Duration::ZERO
+            }
+        );
+        assert_eq!(
+            r.failed(Acquire::Lost),
+            Next::Retry {
+                reconfigure: true,
+                release: true,
+                after: Duration::from_millis(4)
+            }
+        );
+        let Next::Retry { after, .. } = r.failed(Acquire::Other) else {
+            panic!()
+        };
+        assert_eq!(after, Duration::from_millis(8));
+        // Success starts over.
+        r.ok();
+        assert!(matches!(
+            r.failed(Acquire::Outdated),
+            Next::Retry { release: false, .. }
+        ));
+    }
+
+    #[test]
+    fn refusals_in_a_row_fail_the_painter() {
+        let mut r = Retry::default();
+        let mut total = Duration::ZERO;
+        for _ in 0..MAX_STREAK {
+            match r.failed(Acquire::Lost) {
+                Next::Retry { after, .. } => total += after,
+                Next::Fail(why) => panic!("failed early: {why}"),
+            }
+        }
+        assert!(matches!(r.failed(Acquire::Lost), Next::Fail(_)));
+        // Giving up takes well under a second of backoff.
+        assert!(total < Duration::from_secs(1), "{total:?}");
+    }
+
+    #[test]
+    fn timeouts_release_frames_and_never_fail() {
+        let mut r = Retry::default();
+        for i in 0..1000 {
+            match r.failed(Acquire::Timeout) {
+                Next::Retry {
+                    reconfigure,
+                    release,
+                    after,
+                } => {
+                    assert!(!reconfigure && release, "timeout {i}");
+                    assert!(after > Duration::ZERO && after <= Duration::from_millis(250));
+                }
+                Next::Fail(why) => panic!("timeout {i} failed: {why}"),
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_memory_fails_at_once() {
+        assert!(matches!(
+            Retry::default().failed(Acquire::OutOfMemory),
+            Next::Fail(_)
+        ));
     }
 }
