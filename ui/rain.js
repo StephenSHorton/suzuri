@@ -31,7 +31,6 @@ let cw = 0
 let ch = 0
 let rows = 0
 let timer = 0
-let last = 0
 let ticks = 0
 
 function resolve(value) {
@@ -92,10 +91,8 @@ function step() {
   }
 }
 
-function frame(now) {
-  timer = requestAnimationFrame(frame)
-  if (now - last < STEP_MS) return
-  last = now
+function tick() {
+  timer = setTimeout(tick, STEP_MS)
   step()
 }
 
@@ -108,10 +105,10 @@ function sync() {
   if (running()) {
     if (!timer) {
       fit()
-      timer = requestAnimationFrame(frame)
+      timer = setTimeout(tick, STEP_MS)
     }
   } else if (timer) {
-    cancelAnimationFrame(timer)
+    clearTimeout(timer)
     timer = 0
   }
   if (!on) {
