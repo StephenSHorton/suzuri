@@ -133,7 +133,23 @@ function block(ctx, ch, c) {
     case "▒": shade(ctx, c, 2); return true
     case "▓": shade(ctx, c, 3); return true
   }
-  ctx.fillRect(x, y, w, h) // the rest of U+2580-259F: Go fills the cell
+  // Lower eighths ▂▃▅▆▇ and left eighths ▉▊▋, as fractions of the cell.
+  const lower = { "▂": 2, "▃": 3, "▅": 5, "▆": 6, "▇": 7 }[ch]
+  if (lower) { const hh = Math.max(1, div(h * lower, 8)); ctx.fillRect(x, y + h - hh, w, hh); return true }
+  const left = { "▉": 7, "▊": 6, "▋": 5 }[ch]
+  if (left) { ctx.fillRect(x, y, Math.max(1, div(w * left, 8)), h); return true }
+  if (ch === "▕") { const ww = Math.max(1, div(w, 8)); ctx.fillRect(x + w - ww, y, ww, h); return true }
+  // Quadrants ▖▗▘▙▚▛▜▝▞▟: upper-left 1, upper-right 2, lower-left 4, lower-right 8.
+  const quads = { "▖": 4, "▗": 8, "▘": 1, "▙": 13, "▚": 9, "▛": 7, "▜": 11, "▝": 2, "▞": 6, "▟": 14 }[ch]
+  if (quads) {
+    const hw = div(w, 2), hh = div(h, 2)
+    if (quads & 1) ctx.fillRect(x, y, hw, hh)
+    if (quads & 2) ctx.fillRect(x + hw, y, w - hw, hh)
+    if (quads & 4) ctx.fillRect(x, y + hh, hw, h - hh)
+    if (quads & 8) ctx.fillRect(x + hw, y + hh, w - hw, h - hh)
+    return true
+  }
+  ctx.fillRect(x, y, w, h) // █ and anything left: the whole cell
   return true
 }
 

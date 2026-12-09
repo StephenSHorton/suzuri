@@ -318,7 +318,59 @@ fn block(ink: &mut Ink, ch: char, c: Cell, wt: &Weights) {
                 });
             }
         }
-        // █ and the rest of U+2580-259F: Go fills the cell.
+        // Lower eighths ▂▃▅▆▇ and left eighths ▉▊▋, as the page draws them.
+        '▂' | '▃' | '▅' | '▆' | '▇' => {
+            let n = match ch {
+                '▂' => 2,
+                '▃' => 3,
+                '▅' => 5,
+                '▆' => 6,
+                _ => 7,
+            };
+            let hh = div(h * n, 8).max(1);
+            ink.rect(x, y + h - hh, w, hh);
+        }
+        '▉' | '▊' | '▋' => {
+            let n = match ch {
+                '▉' => 7,
+                '▊' => 6,
+                _ => 5,
+            };
+            ink.rect(x, y, div(w * n, 8).max(1), h);
+        }
+        '▕' => {
+            let ww = div(w, 8).max(1);
+            ink.rect(x + w - ww, y, ww, h);
+        }
+        // Quadrants: upper-left 1, upper-right 2, lower-left 4, lower-right 8.
+        '▖' | '▗' | '▘' | '▙' | '▚' | '▛' | '▜' | '▝' | '▞' | '▟' => {
+            let q = match ch {
+                '▖' => 4,
+                '▗' => 8,
+                '▘' => 1,
+                '▙' => 13,
+                '▚' => 9,
+                '▛' => 7,
+                '▜' => 11,
+                '▝' => 2,
+                '▞' => 6,
+                _ => 14,
+            };
+            let (hw, hh) = (div(w, 2), div(h, 2));
+            if q & 1 != 0 {
+                ink.rect(x, y, hw, hh);
+            }
+            if q & 2 != 0 {
+                ink.rect(x + hw, y, w - hw, hh);
+            }
+            if q & 4 != 0 {
+                ink.rect(x, y + hh, hw, h - hh);
+            }
+            if q & 8 != 0 {
+                ink.rect(x + hw, y + hh, w - hw, h - hh);
+            }
+        }
+        // █ and anything left: the whole cell.
         _ => ink.rect(x, y, w, h),
     }
 }
@@ -457,6 +509,28 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 360);
+    }
+
+    #[test]
+    fn quadrants_leave_their_missing_corner_empty() {
+        // Claude Code's mascot draws its eyes as the gap in ▛ and ▜.
+        let wt = Weights::new(8.0, 16.0, 1.0);
+        let c = Cell {
+            x: M,
+            y: M,
+            w: 8,
+            h: 16,
+        };
+        let mut out = Vec::new();
+        draw('▛' as u32, c, &wt, &mut out);
+        let bm = bitmap(&out, 8, 16);
+        let at = |x: i32, y: i32| bm[((y + M) * (8 + 2 * M) + x + M) as usize];
+        assert_eq!((at(1, 1), at(6, 1), at(1, 14), at(6, 14)), (1, 1, 1, 0));
+        out.clear();
+        draw('▜' as u32, c, &wt, &mut out);
+        let bm = bitmap(&out, 8, 16);
+        let at = |x: i32, y: i32| bm[((y + M) * (8 + 2 * M) + x + M) as usize];
+        assert_eq!((at(1, 1), at(6, 1), at(1, 14), at(6, 14)), (1, 1, 0, 1));
     }
 
     #[test]
