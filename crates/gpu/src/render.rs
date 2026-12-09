@@ -2029,8 +2029,8 @@ mod tests {
                 assert_ne!(plain, italic, "{name}: italic is upright");
                 assert!(lit(&bold) > lit(&plain), "{name}: bold is not heavier");
                 // Text is grey: no colour anywhere off the emoji row.
-                for y in 0..emoji_row {
-                    let row = cells_px(&px, w, &st, y, 0, cells[y].len());
+                for (y, r) in cells.iter().enumerate().take(emoji_row) {
+                    let row = cells_px(&px, w, &st, y, 0, r.len());
                     let c = row.iter().filter(|p| colourful(p)).count();
                     assert_eq!(c, 0, "{name}: row {y} has {c} colour pixels");
                 }
