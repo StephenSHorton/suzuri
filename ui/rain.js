@@ -1,9 +1,11 @@
 // Rain (Settings › Look › Rain, config shell_ambient "rain"): falling glyphs
 // over the panes, in the theme's colours. One canvas over #root that takes no
 // pointer events and blends with what is under it, so the terminal's text
-// stays on top. Go's shell_matrix_opacity (0-100) and shell_rain_color still
+// stays on top (with native painting it draws plainly instead, fainter:
+// rain_blend.js). Go's shell_matrix_opacity (0-100) and shell_rain_color still
 // set its strength and tint when present.
 import { parseColor } from "./theme_palette.js"
+import { rainLook } from "./rain_blend.js"
 
 const { invoke } = window.__TAURI__.core
 
@@ -11,7 +13,6 @@ const GLYPHS = "ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅ�
 const STEP_MS = 70
 const FADE = 0.07
 const SPAWN = 0.012
-const STRENGTH = 0.55
 const COLOR_EVERY = 30
 
 const canvas = document.createElement("canvas")
@@ -46,9 +47,9 @@ function resolve(value) {
 function readColors() {
   ink = resolve(tint || "var(--color-success, var(--color-text-primary))")
   const bg = parseColor(resolve("var(--term-bg, var(--color-background-body))"))
-  const light = bg ? 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b > 140 : false
-  canvas.style.mixBlendMode = light ? "multiply" : "screen"
-  canvas.style.opacity = String(STRENGTH * level)
+  const look = rainLook(bg, document.documentElement.classList.contains("gpu"), level)
+  canvas.style.mixBlendMode = look.blend
+  canvas.style.opacity = String(look.opacity)
 }
 
 function fit() {
@@ -134,6 +135,9 @@ function apply(cfg) {
 }
 
 new ResizeObserver(() => { if (timer) fit() }).observe(canvas)
+// The theme, the mode and native painting (html.gpu, which goes when the
+// painter stops) are all on <html>: look again when they change.
+new MutationObserver(() => { if (on) readColors() }).observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style", "data-astryx-theme", "data-theme"] })
 document.addEventListener("visibilitychange", sync)
 window.addEventListener("focus", sync)
 window.addEventListener("blur", sync)
