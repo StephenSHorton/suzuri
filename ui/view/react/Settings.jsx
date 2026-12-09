@@ -297,6 +297,12 @@ function LookPage({ cfg, meta, show, onSet, themeIcon }) {
           </SegmentedControl>
         </FieldRow>
       )}
+      {show.has("paint") && meta.native_paint && (
+        <FieldRow label="Native painting" description="Draw the terminal with the GPU. Turn off to use the web painter; turning it back on applies to new windows.">
+          <Switch label="Native painting" isLabelHidden
+            value={cfg.paint !== "page"} onChange={(on) => onSet({ paint: on ? "native" : "page" })} />
+        </FieldRow>
+      )}
     </FormLayout>
   )
 }

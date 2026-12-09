@@ -18,6 +18,8 @@ export interface Settings {
   ui_text_size?: string
   /** "rain": falling code over the terminal; "none" (the default): nothing. */
   shell_ambient?: string
+  /** "native" (the default): the app's GPU painter draws the terminal; "page": the webview's canvases. */
+  paint?: string
   notice_position?: string
   animate_unfocused?: boolean
   restore_sessions?: boolean
@@ -41,6 +43,8 @@ export interface SettingsMeta {
   text_size_labels?: Record<string, string>
   notice_positions?: string[]
   notice_labels?: Record<string, string>
+  /** The host has a native painter: Look shows the Native painting switch (part `paint`). */
+  native_paint?: boolean
   [key: string]: unknown
 }
 

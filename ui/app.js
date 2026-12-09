@@ -166,14 +166,17 @@ function startWorker(boot) {
   return ready
 }
 
-// RSZ_PAINT=gpu (macOS; app/src/gpu.rs): a native painter under the page
+// Native painting (macOS, on by default; Settings › Look › Native painting,
+// RSZ_PAINT overrides it; app/src/gpu.rs): a native painter under the page
 // paints every pane's cells. As with the worker, the views only measure;
 // the page leaves the pane bodies and its own background clear (html.gpu
 // in style.css), and frames never come here: the painter acks each one
 // once it is on screen and sends the pane a `painted` message. The page
 // tells the painter its look and where each pane is (gpu_sync.js), only
-// on an event that may have changed them. If the painter fails, the page
-// paints again (gpu-failed below).
+// on an event that may have changed them. If the painter fails, or the
+// switch is turned off, the page paints again (gpu-failed below). Turning
+// it back on applies to new windows: each pane holds its painter from when
+// it opened.
 let gpu = false
 let gpuSync = null // gpu_sync.js's syncer, while the painter runs
 const gpuStops = [] // what startGpu set up, undone by stopGpu
@@ -233,10 +236,10 @@ async function startGpu() {
   let unlisten
   try {
     unlisten = await window.__TAURI__.event.listen("gpu-failed", (e) => {
-      const { label, reason } = e.payload || {}
+      const { label, reason, off } = e.payload || {}
       if (me && label && label !== me) return
       if (starting) failedEarly ??= String(reason)
-      else stopGpu(String(reason))
+      else stopGpu(String(reason), !!off)
     })
   } catch (e) {
     // No way to hear of a failure: blank panes then. The page paints.
@@ -320,12 +323,13 @@ function undoGpu() {
 // (gpu_released answered): a pane that gets its id after that asks for a
 // full frame (Pane.ready), as its first one may have gone to the painter.
 let gpuHandedBack = false
-// The painter failed (app/src/gpu.rs painter_failed; its view is out of
-// the window already): every view paints its own frames again, then each
-// pane sends a full frame once Rust routes frames here (gpu_released).
-async function stopGpu(reason) {
+// The painter failed, or was turned off (app/src/gpu.rs hand_back; its view
+// is out of the window already): every view paints its own frames again,
+// then each pane sends a full frame once Rust routes frames here
+// (gpu_released).
+async function stopGpu(reason, off = false) {
   if (!gpu) return
-  log("gpu painter failed, the page paints:", reason)
+  log(off ? "gpu painter off, the page paints:" : "gpu painter failed, the page paints:", reason)
   gpu = false
   undoGpu()
   const panes = everyPane()
@@ -1579,7 +1583,12 @@ function openSettings() {
   if (!settings.isOpen) settings.open()
 }
 
-window.addEventListener("rsz:config", (e) => { settingsCfg = e.detail })
+window.addEventListener("rsz:config", (e) => {
+  settingsCfg = e.detail
+  // Native painting turned off (here, in another window or by hand): this
+  // window's painter steps aside. Rust says no while RSZ_PAINT=gpu.
+  if (gpu && settingsCfg?.paint === "page") invoke("gpu_stop").catch((err) => log("gpu_stop", String(err)))
+})
 
 // ---- keys: each pane's view takes its keys, IME and pastes (ui/view),
 // after suzuri's own (pane_input.js: shortcuts, the input bar).

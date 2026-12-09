@@ -43,6 +43,13 @@ test("terminal parts: font, size, cursor on Look; new-tab profile and profiles o
   assert.deepEqual(pagesFor(["profiles"]).map((p) => p.id), ["session"])
 })
 
+test("native painting: last on Look, saved as paint, never in a host's terminal parts", () => {
+  assert.equal(LOOK_PARTS.at(-1), "paint")
+  assert.equal(PART_KEYS.paint, "paint")
+  assert.ok(!TERMINAL_PARTS.includes("paint"))
+  assert.ok(!TERMINAL_PARTS.includes("rain"))
+})
+
 test("a new profile's name skips names already taken", () => {
   assert.equal(newProfileName([{ name: "default" }]), "Profile 2")
   assert.equal(newProfileName([{ name: "x" }, { name: "profile 3" }]), "Profile 4")
