@@ -18,6 +18,7 @@ mod cli;
 mod clip;
 mod complete;
 mod config;
+mod gpu;
 mod hang;
 mod keeper;
 mod notes;
@@ -131,6 +132,20 @@ enum Msg<'a> {
     /// The program posted a notification (ui/activity.js: it may want you).
     #[serde(rename = "notice")]
     Notified,
+    /// RSZ_PAINT=gpu: the painter put this frame on screen (gpu.rs). The
+    /// page's decodeHeader fields; the pane is acked already.
+    #[serde(rename = "painted")]
+    Painted {
+        seq: u32,
+        cols: u16,
+        rows: u16,
+        cx: u16,
+        cy: u16,
+        shape: u8,
+        modes: u32,
+        offset: u32,
+        history: u32,
+    },
 }
 
 fn json(m: &Msg) -> InvokeResponseBody {
@@ -144,6 +159,8 @@ fn pane_open(
     panes: State<'_, Arc<Panes>>,
     bridge: State<'_, Option<Arc<bridge::Bridge>>>,
     notes: State<'_, notices::Notices>,
+    painters: State<'_, gpu::Painters>,
+    webview: tauri::Webview,
     app: tauri::AppHandle,
     cols: u16,
     rows: u16,
@@ -167,7 +184,14 @@ fn pane_open(
         .filter(|s| !s.is_empty())
         .map(|s| config::split_args(&s));
     let command = launch_command(command, env_cmd, profile.is_some(), inherited, prof_cmd);
-    let sink = pane_sink(Arc::clone(&panes), id, on_frame, app, notes.inner().clone());
+    let sink = pane_sink(
+        Arc::clone(&panes),
+        id,
+        on_frame,
+        app,
+        notes.inner().clone(),
+        painters.get(webview.label()),
+    );
     // A pane split from another starts in that pane's cwd (Go suzuri's cwd.go).
     let restored_cwd = cwd.filter(|d| std::path::Path::new(d).is_dir());
     let cwd = restored_cwd.or_else(|| {
@@ -260,6 +284,8 @@ fn kept_list(panes: State<'_, Arc<Panes>>) -> serde_json::Value {
 fn pane_attach(
     panes: State<'_, Arc<Panes>>,
     notes: State<'_, notices::Notices>,
+    painters: State<'_, gpu::Painters>,
+    webview: tauri::Webview,
     app: tauri::AppHandle,
     id: u32,
     on_frame: Channel<InvokeResponseBody>,
@@ -269,7 +295,14 @@ fn pane_attach(
         return Err(format!("pane {id} is open already"));
     }
     panes.next.fetch_max(id, Ordering::Relaxed);
-    let sink = pane_sink(Arc::clone(&panes), id, on_frame, app, notes.inner().clone());
+    let sink = pane_sink(
+        Arc::clone(&panes),
+        id,
+        on_frame,
+        app,
+        notes.inner().clone(),
+        painters.get(webview.label()),
+    );
     let k = keeper::Kept::attach(&dir, id, sink).map_err(|e| e.to_string())?;
     let size = (
         k.hello["cols"].as_u64().unwrap_or(80) as u16,
@@ -300,13 +333,22 @@ fn pane_attach(
 fn pane_borrow(
     panes: State<'_, Arc<Panes>>,
     notes: State<'_, notices::Notices>,
+    painters: State<'_, gpu::Painters>,
+    webview: tauri::Webview,
     app: tauri::AppHandle,
     socket: String,
     on_frame: Channel<InvokeResponseBody>,
 ) -> Result<(u32, u16, u16), String> {
     let sock = keeper::foreign_sock(std::path::Path::new(&socket)).map_err(|e| e.to_string())?;
     let id = panes.new_id();
-    let sink = pane_sink(Arc::clone(&panes), id, on_frame, app, notes.inner().clone());
+    let sink = pane_sink(
+        Arc::clone(&panes),
+        id,
+        on_frame,
+        app,
+        notes.inner().clone(),
+        painters.get(webview.label()),
+    );
     let mut k = keeper::Kept::attach_sock(&sock, sink).map_err(|e| e.to_string())?;
     k.borrowed = true;
     let (cols, rows) = (
@@ -377,9 +419,44 @@ fn pane_sink(
     on_frame: Channel<InvokeResponseBody>,
     app: tauri::AppHandle,
     notes: notices::Notices,
+    gpu: Option<rsz_gpu::Gpu>,
 ) -> Sink {
+    // RSZ_PAINT=gpu: frames go to this window's painter, which acks each
+    // one to the pane once it is on screen and tells the page (gpu.rs).
+    if let Some(g) = &gpu {
+        let (ch, pr) = (on_frame.clone(), Arc::clone(&panes_ref));
+        g.add_pane(
+            id,
+            Arc::new(move |h: &rsz_gpu::Header| {
+                if let Some(p) = pr.get(id) {
+                    p.ack(h.seq);
+                }
+                let _ = ch.send(json(&Msg::Painted {
+                    seq: h.seq,
+                    cols: h.cols,
+                    rows: h.rows,
+                    cx: h.cx,
+                    cy: h.cy,
+                    shape: h.shape,
+                    modes: h.modes,
+                    offset: h.offset,
+                    history: h.history,
+                }));
+            }),
+        );
+    }
     Arc::new(move |o| {
         let _ = match o {
+            Out::Frame(b) if gpu.is_some() => {
+                let g = gpu.as_ref().unwrap();
+                if let Err(e) = g.frame(id, &b) {
+                    log::warn!("pane {id}: the painter refused a frame: {e}");
+                    if let Some(p) = panes_ref.get(id) {
+                        p.redraw();
+                    }
+                }
+                Ok(())
+            }
             Out::Frame(b) => match &panes_ref.bus {
                 Some(bus) => {
                     bus.send(id, b);
@@ -427,6 +504,9 @@ fn pane_sink(
                 panes_ref.titles.lock().remove(&id);
                 panes_ref.sizes.lock().remove(&id);
                 panes_ref.launch.lock().remove(&id);
+                if let Some(g) = &gpu {
+                    g.remove_pane(id);
+                }
                 on_frame.send(json(&Msg::Exit { code }))
             }
             Out::Notice(n) => {
@@ -1333,6 +1413,7 @@ fn main() {
         })
         .manage(bridge)
         .manage(panes)
+        .manage(gpu::Painters::default())
         .manage(update::Pending::default())
         .manage(caffeine::new())
         .invoke_handler(tauri::generate_handler![
@@ -1349,6 +1430,10 @@ fn main() {
             pane_focus,
             pane_ack,
             pane_redraw,
+            gpu::gpu_start,
+            gpu::gpu_style,
+            gpu::gpu_layout,
+            gpu::gpu_visible,
             pane_close,
             pane_select,
             pane_copy,

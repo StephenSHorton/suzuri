@@ -30,6 +30,8 @@ import { showToast } from "./chrome/Toasts.jsx"
 import { showHud, hideHud } from "./chrome/Hud.jsx"
 
 import { layoutOf, restorePlan } from "./kept_layout.js"
+// The bundled face's built path, for the gpu painter (app/src/gpu.rs).
+import gohuUrl from "./view/fonts/GohuFontuni14NerdFontMono-Regular.ttf?url"
 import { preamble, resumeCommand, savedPlan } from "./restore_session.js"
 const { invoke, Channel } = window.__TAURI__.core
 const log = (...a) => invoke("ui_log", { line: a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ") })
@@ -93,7 +95,7 @@ const WINDOW_CELLS = { cellMetrics, fontSpec, setStyle() {}, resetMetrics() {} }
 // send the next (one frame in flight per pane).
 let frameSock = null
 function ackFrame(p, seq) {
-  if (!p.id) return
+  if (!p.id || gpu) return // the gpu painter acks its frames itself
   if (worker) {
     // The worker acks socket frames itself; Channel frames ack here.
     if (!frameSock) invoke("pane_ack", { id: p.id, seq: seq >>> 0 })
@@ -160,6 +162,72 @@ function startWorker(boot) {
   }
   watchDpr()
   return ready
+}
+
+// RSZ_PAINT=gpu (macOS; app/src/gpu.rs): a native painter under the page
+// paints every pane's cells. As with the worker, the views only measure;
+// the page leaves the pane bodies and its own background clear (html.gpu
+// in style.css), and frames never come here: the painter acks each one
+// once it is on screen and sends the pane a `painted` message. The page
+// tells the painter its look and where each pane is, on any change.
+let gpu = false
+let gpuSent = { style: "", layout: "" }
+let gpuCtx = null
+const gpuColors = new Map()
+// A CSS colour as [r, g, b, a] (0-255), through a 1x1 canvas.
+function cssRgba(css) {
+  let v = gpuColors.get(css)
+  if (v) return v
+  gpuCtx ||= document.createElement("canvas").getContext("2d", { willReadFrequently: true })
+  gpuCtx.clearRect(0, 0, 1, 1)
+  gpuCtx.fillStyle = "#000"
+  gpuCtx.fillStyle = css
+  gpuCtx.fillRect(0, 0, 1, 1)
+  v = [...gpuCtx.getImageData(0, 0, 1, 1).data]
+  gpuColors.set(css, v)
+  return v
+}
+function gpuStyle() {
+  const st = styleState()
+  const { cw, ch, base } = cellMetrics()
+  const page = getComputedStyle(document.documentElement).getPropertyValue("--color-background-body").trim() || st.void
+  return { void: cssRgba(st.void), page: cssRgba(page), selection: cssRgba(st.selection), px: st.font[1], cw, ch, base, dpr: window.devicePixelRatio || 1 }
+}
+// Every animation frame: the look and each shown pane's place, sent when
+// they change. A pane on a hidden tab has no box and is left out.
+function gpuSync() {
+  requestAnimationFrame(gpuSync)
+  const style = gpuStyle()
+  const s = JSON.stringify(style)
+  if (s !== gpuSent.style) {
+    gpuSent.style = s
+    invoke("gpu_style", { style }).catch((e) => log("gpu_style", String(e)))
+  }
+  const panes = []
+  for (const p of everyPane()) {
+    if (!p.id || !p.body?.isConnected) continue
+    const b = p.body.getBoundingClientRect()
+    if (!b.width || !b.height) continue
+    const c = p.canvas.getBoundingClientRect()
+    panes.push({ id: p.id, fill: [b.left, b.top, b.width, b.height], cells: [c.left, c.top] })
+  }
+  const l = JSON.stringify([panes, innerHeight])
+  if (l !== gpuSent.layout) {
+    gpuSent.layout = l
+    invoke("gpu_layout", { panes, innerHeight }).catch((e) => log("gpu_layout", String(e)))
+  }
+}
+async function startGpu() {
+  try {
+    await invoke("gpu_start", { font: new URL(gohuUrl, location.href).pathname })
+  } catch (e) {
+    log("gpu painter off:", String(e))
+    return false
+  }
+  document.documentElement.classList.add("gpu")
+  document.addEventListener("visibilitychange", () => invoke("gpu_visible", { on: !document.hidden }).catch(() => {}))
+  requestAnimationFrame(gpuSync)
+  return true
 }
 
 // The worker painted these panes' frames, ending at m.at (epoch ms).
@@ -278,13 +346,13 @@ class PaneView {
       // The pointer acts only once pane_open has answered (the pane has an id).
       ready: () => !!this.id,
       caret: () => (this.barActive() ? this.barEl.querySelector(".caret") : this.cursor),
-      paint: worker ? "external" : "view",
+      paint: worker || gpu ? "external" : "view",
       // A worker pane's frames wait in this.queue until pane_open answers;
       // an imgpos waits with them.
       framesPending: () => this.queue.length > 0,
       // paste() below debounces every clipboard paste, the view's chords too.
       debouncePaste: false,
-      screen: worker ? () => WINDOW_CELLS : (c) => (this.screen = new Screen(c, window.devicePixelRatio || 1)),
+      screen: worker || gpu ? () => WINDOW_CELLS : (c) => (this.screen = new Screen(c, window.devicePixelRatio || 1)),
     })
     this.el.append(this.barEl)
     this.body = this.el.querySelector(".rsz-view")
@@ -385,6 +453,11 @@ class PaneView {
     if (m instanceof ArrayBuffer) return this.enqueue(m)
     if (ArrayBuffer.isView(m)) return this.enqueue(m.buffer.slice(m.byteOffset, m.byteOffset + m.byteLength))
     if (Array.isArray(m)) return this.enqueue(new Uint8Array(m).buffer)
+    if (gpu) {
+      // The gpu painter showed a frame (already acked): the DOM follows.
+      const msg = typeof m === "string" ? JSON.parse(m) : m
+      if (msg?.t === "painted") return this.disposed ? undefined : this.painted(msg, performance.now())
+    }
     // The view takes title, exit, img, imgdrop, imgpos and progress, then
     // hands every message to onMessage. A closed pane's view is gone, but
     // what the core still sends (an OSC 52 copy, title, shell) is handled.
@@ -1647,9 +1720,11 @@ async function start() {
   window.rszTrace = boot.trace
   home = boot.home
   const canWorker = typeof OffscreenCanvas !== "undefined" && "transferControlToOffscreen" in HTMLCanvasElement.prototype
-  if (boot.paint === "worker" && canWorker) await startWorker(boot)
-  else if (boot.ws) connectFrames(boot.ws)
-  log("paint:", worker ? "worker" : "main", "transport:", boot.ws ? "socket" : "channel")
+  // With the gpu painter, frames go to it and never come here.
+  if (boot.paint === "gpu") gpu = await startGpu()
+  if (!gpu && boot.paint === "worker" && canWorker) await startWorker(boot)
+  else if (!gpu && boot.ws) connectFrames(boot.ws)
+  log("paint:", gpu ? "gpu" : worker ? "worker" : "main", "transport:", boot.ws ? "socket" : "channel")
   settingsCfg = await invoke("config_get").catch(() => null)
   if (settingsCfg) announce(settingsCfg)
   // Kept shells come back first; a bench or UI test always starts fresh.

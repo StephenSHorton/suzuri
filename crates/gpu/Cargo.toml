@@ -1,0 +1,28 @@
+[package]
+name = "rsz-gpu"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "suzuri's native pane painter: rsz-term frames drawn with wgpu under a see-through webview (macOS, opt-in)"
+
+[dependencies]
+parking_lot = { workspace = true }
+
+# The painter itself is macOS only for now: Metal through wgpu, and an
+# NSView placed under the WKWebView. The frame decoder (grid.rs) builds
+# everywhere, so Windows and Linux builds and tests are unchanged.
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "27", default-features = false, features = ["metal", "wgsl"] }
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+ab_glyph = "0.2"
+raw-window-handle = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSValue", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = ["NSView", "NSResponder", "NSWindow", "NSScreen"] }
+
+[dev-dependencies]
+# Test frames come from rsz-term's own encoder, so the decoder can't drift
+# from the format.
+rsz-term = { path = "../term" }
