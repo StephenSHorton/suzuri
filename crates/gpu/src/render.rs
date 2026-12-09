@@ -677,10 +677,15 @@ fn build(
             }
             // Glyphs, then underlines and strikes.
             for (x, c) in row.iter().enumerate() {
-                if c.attrs & A_HIDDEN != 0 || c.cp == 0 || c.cp == b' ' as u32 {
+                if c.attrs & A_HIDDEN != 0 || c.cp == 0 {
                     continue;
                 }
+                // A space draws nothing, unless it bases a cluster (a space
+                // and a combining mark).
                 let cluster = g.cluster(x as u16, y);
+                if c.cp == b' ' as u32 && cluster.is_none() {
+                    continue;
+                }
                 let wide = row.get(x + 1).is_some_and(|n| n.cp == 0)
                     || cluster.is_some_and(|(w, _)| w == 2);
                 // Box drawing, blocks and wedges: drawn into the cell, as
@@ -1951,7 +1956,8 @@ mod tests {
         fn sheet(label: &str) -> (Vec<Row>, usize, Vec<usize>) {
             use f::{A_BOLD as B, A_ITALIC as I};
             let rows = vec![
-                Row::new(0).text(&format!("{label:<9} {SAMPLE}"), 0),
+                // Every sample starts at column 10, so rows compare.
+                Row::new(0).text(&format!("{:<9} {SAMPLE}", &label[..label.len().min(9)]), 0),
                 Row::new(1).text(&format!("{:<9} {SAMPLE}", "bold"), B),
                 Row::new(2).text(&format!("{:<9} {SAMPLE}", "italic"), I),
                 Row::new(3).text(&format!("{:<9} {SAMPLE}", "bold ital"), B | I),

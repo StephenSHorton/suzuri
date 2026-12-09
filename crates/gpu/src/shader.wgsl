@@ -1,6 +1,7 @@
 // One instanced quad per fill or glyph. A glyph samples its slot in the R8
 // atlas (coverage) and takes its colour; a fill (glyph 0xffff) is solid.
-// Bit 30 of glyph marks a wide glyph: two slots side by side. Bit 29 marks
+// Bit 30 of glyph spans two slots side by side: a wide glyph, and every
+// narrow one too (its overhang, as an italic's, goes on into the next cell). Bit 29 marks
 // a shade (░▒▓): a fill inked as a checkerboard of squares glyph & 0xffff
 // pixels wide, from the quad's top left (the page's shade()). Bit 28 marks
 // a colour glyph (emoji): its slot is in the RGBA atlas (same slot size and
