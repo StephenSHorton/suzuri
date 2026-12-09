@@ -32,6 +32,7 @@ import { showHud, hideHud } from "./chrome/Hud.jsx"
 import { layoutOf, restorePlan } from "./kept_layout.js"
 // The bundled face's built path, for the gpu painter (app/src/gpu.rs).
 import gohuUrl from "./view/fonts/GohuFontuni14NerdFontMono-Regular.ttf?url"
+import { gpuSyncer } from "./gpu_sync.js"
 import { preamble, resumeCommand, savedPlan } from "./restore_session.js"
 const { invoke, Channel } = window.__TAURI__.core
 const log = (...a) => invoke("ui_log", { line: a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ") })
@@ -94,6 +95,7 @@ const WINDOW_CELLS = { cellMetrics, fontSpec, setStyle() {}, resetMetrics() {} }
 // Flow control: tell the pane its frames up to seq are painted, so it may
 // send the next (one frame in flight per pane).
 let frameSock = null
+let bootWs = "" // boot.ws: the frame socket's address, when Rust has one
 function ackFrame(p, seq) {
   if (!p.id || gpu) return // the gpu painter acks its frames itself
   if (worker) {
@@ -169,9 +171,12 @@ function startWorker(boot) {
 // the page leaves the pane bodies and its own background clear (html.gpu
 // in style.css), and frames never come here: the painter acks each one
 // once it is on screen and sends the pane a `painted` message. The page
-// tells the painter its look and where each pane is, on any change.
+// tells the painter its look and where each pane is (gpu_sync.js), only
+// on an event that may have changed them. If the painter fails, the page
+// paints again (gpu-failed below).
 let gpu = false
-let gpuSent = { style: "", layout: "" }
+let gpuSync = null // gpu_sync.js's syncer, while the painter runs
+const gpuStops = [] // what startGpu set up, undone by stopGpu
 let gpuCtx = null
 const gpuColors = new Map()
 // A CSS colour as [r, g, b, a] (0-255), through a 1x1 canvas.
@@ -193,30 +198,28 @@ function gpuStyle() {
   const page = getComputedStyle(document.documentElement).getPropertyValue("--color-background-body").trim() || st.void
   return { void: cssRgba(st.void), page: cssRgba(page), selection: cssRgba(st.selection), px: st.font[1], cw, ch, base, dpr: window.devicePixelRatio || 1 }
 }
-// Every animation frame: the look and each shown pane's place, sent when
-// they change. A pane on a hidden tab has no box and is left out.
-function gpuSync() {
-  requestAnimationFrame(gpuSync)
-  const style = gpuStyle()
-  const s = JSON.stringify(style)
-  if (s !== gpuSent.style) {
-    gpuSent.style = s
-    invoke("gpu_style", { style }).catch((e) => log("gpu_style", String(e)))
-  }
+// Each shown pane's place. A pane on a hidden tab has no box and is left
+// out. Pane bodies are watched for size changes as they come and go.
+let gpuResize = null
+const gpuWatched = new Set()
+function gpuPanes() {
   const panes = []
+  const seen = new Set()
   for (const p of everyPane()) {
-    if (!p.id || !p.body?.isConnected) continue
+    if (!p.body?.isConnected) continue
+    seen.add(p.body)
+    if (!gpuWatched.has(p.body)) { gpuWatched.add(p.body); gpuResize?.observe(p.body) }
+    if (!p.id) continue
     const b = p.body.getBoundingClientRect()
     if (!b.width || !b.height) continue
     const c = p.canvas.getBoundingClientRect()
     panes.push({ id: p.id, fill: [b.left, b.top, b.width, b.height], cells: [c.left, c.top] })
   }
-  const l = JSON.stringify([panes, innerHeight])
-  if (l !== gpuSent.layout) {
-    gpuSent.layout = l
-    invoke("gpu_layout", { panes, innerHeight }).catch((e) => log("gpu_layout", String(e)))
-  }
+  for (const el of gpuWatched) if (!seen.has(el)) { gpuWatched.delete(el); gpuResize?.unobserve(el) }
+  return panes
 }
+// Something may have moved or restyled a pane: sync on the next frame.
+const gpuChanged = () => gpuSync?.schedule()
 async function startGpu() {
   try {
     await invoke("gpu_start", { font: new URL(gohuUrl, location.href).pathname })
@@ -225,9 +228,69 @@ async function startGpu() {
     return false
   }
   document.documentElement.classList.add("gpu")
-  document.addEventListener("visibilitychange", () => invoke("gpu_visible", { on: !document.hidden }).catch(() => {}))
-  requestAnimationFrame(gpuSync)
+  gpuSync = gpuSyncer(
+    { style: gpuStyle, panes: gpuPanes, innerHeight: () => innerHeight, dpr: () => window.devicePixelRatio || 1 },
+    {
+      style: (style) => invoke("gpu_style", { style }).catch((e) => log("gpu_style", String(e))),
+      layout: (panes, innerHeight) => invoke("gpu_layout", { panes, innerHeight }).catch((e) => log("gpu_layout", String(e))),
+    },
+  )
+  // Sizes: the window, #root and every pane body (gpuPanes adds them).
+  gpuResize = new ResizeObserver(gpuChanged)
+  gpuResize.observe(root)
+  addEventListener("resize", gpuChanged)
+  // The theme and mode (data-astryx-theme, the --term-* and token styles)
+  // live on <html>; the page colour comes from there.
+  const themeWatch = new MutationObserver(gpuChanged)
+  themeWatch.observe(document.documentElement, { attributes: true })
+  // The terminal's colours and font (frame.js).
+  onStyle(gpuChanged)
+  // A move to a screen with another pixel ratio.
+  let dprQuery = null
+  const watchDpr = () => {
+    dprQuery = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
+    dprQuery.addEventListener("change", onDpr, { once: true })
+  }
+  const onDpr = () => { gpuChanged(); watchDpr() }
+  watchDpr()
+  const onVisible = () => {
+    invoke("gpu_visible", { on: !document.hidden }).catch(() => {})
+    // Animation frames don't run while hidden: catch up at once.
+    if (!document.hidden) gpuSync?.now()
+  }
+  document.addEventListener("visibilitychange", onVisible)
+  gpuStops.push(() => {
+    gpuResize.disconnect()
+    gpuResize = null
+    gpuWatched.clear()
+    removeEventListener("resize", gpuChanged)
+    themeWatch.disconnect()
+    onStyle(null)
+    dprQuery?.removeEventListener("change", onDpr)
+    document.removeEventListener("visibilitychange", onVisible)
+  })
+  // If the painter fails after it started, the page paints again.
+  window.__TAURI__.event.listen("gpu-failed", (e) => stopGpu(String(e.payload))).then((un) => gpuStops.push(un))
+  gpuChanged()
   return true
+}
+// The painter failed (app/src/gpu.rs painter_failed; its view is out of
+// the window already): every view paints its own frames again, then each
+// pane sends a full frame once Rust routes frames here (gpu_released).
+async function stopGpu(reason) {
+  if (!gpu) return
+  log("gpu painter failed, the page paints:", reason)
+  gpu = false
+  gpuSync?.stop()
+  gpuSync = null
+  for (const stop of gpuStops.splice(0)) stop()
+  document.documentElement.classList.remove("gpu")
+  const panes = everyPane()
+  for (const p of panes) p.view.paintHere((c) => (p.screen = new Screen(c, window.devicePixelRatio || 1)))
+  // The page painter's own transport: the frame socket, when Rust has one.
+  if (bootWs && !frameSock) connectFrames(bootWs)
+  await invoke("gpu_released").catch((e) => log("gpu_released", String(e)))
+  for (const p of panes) if (p.id && !p.disposed) invoke("pane_redraw", { id: p.id })
 }
 
 // The worker painted these panes' frames, ending at m.at (epoch ms).
@@ -426,6 +489,7 @@ class PaneView {
   // pane_open or pane_attach answered: the pane has its id.
   ready(cols, rows) {
     byId.set(this.id, this)
+    gpuChanged() // the painter learns where it is
     if (worker) {
       const off = this.canvas.transferControlToOffscreen()
       worker.postMessage({ t: "pane", id: this.id, canvas: off }, [off])
@@ -453,16 +517,21 @@ class PaneView {
     if (m instanceof ArrayBuffer) return this.enqueue(m)
     if (ArrayBuffer.isView(m)) return this.enqueue(m.buffer.slice(m.byteOffset, m.byteOffset + m.byteLength))
     if (Array.isArray(m)) return this.enqueue(new Uint8Array(m).buffer)
-    if (gpu) {
-      // The gpu painter showed a frame (already acked): the DOM follows.
-      const msg = typeof m === "string" ? JSON.parse(m) : m
-      if (msg?.t === "painted") return this.disposed ? undefined : this.painted(msg, performance.now())
+    const msg = typeof m === "string" ? JSON.parse(m) : m
+    if (msg?.t === "painted") {
+      // The gpu painter showed a frame (already acked): the DOM follows,
+      // then the painter may send the next header (gpu.rs Pacer). One
+      // that was on its way when the painter failed is dropped.
+      if (!gpu) return
+      if (!this.disposed) this.painted(msg, performance.now())
+      if (this.id) invoke("gpu_painted_seen", { id: this.id })
+      return
     }
     // The view takes title, exit, img, imgdrop, imgpos and progress, then
     // hands every message to onMessage. A closed pane's view is gone, but
     // what the core still sends (an OSC 52 copy, title, shell) is handled.
-    if (this.disposed) return this.onMessage(typeof m === "string" ? JSON.parse(m) : m)
-    this.view.message(m)
+    if (this.disposed) return this.onMessage(msg)
+    this.view.message(msg)
   }
 
   onMessage(msg) {
@@ -856,6 +925,7 @@ function render(tab = activeTab) {
   const panes = allPanes(tab.tree)
   for (const p of panes) p.el.classList.toggle("solo", panes.length === 1)
   renderStrip()
+  gpuChanged() // panes moved, came or went (a move need not resize them)
 }
 
 function findParent(node, target, parent = null) {
@@ -1704,6 +1774,7 @@ async function bench(boot, target) {
 // change alone needs only a repaint (Rust sends full frames itself).
 // (relayout() above is #293's: after a layout op.)
 function refitFont(font = true) {
+  gpuChanged() // the cell size, or the colours
   if (!font) return
   for (const p of everyPane()) {
     // Main thread: the canvas resizes now. Worker: its CSS size follows at
@@ -1721,6 +1792,7 @@ async function start() {
   home = boot.home
   const canWorker = typeof OffscreenCanvas !== "undefined" && "transferControlToOffscreen" in HTMLCanvasElement.prototype
   // With the gpu painter, frames go to it and never come here.
+  bootWs = boot.ws
   if (boot.paint === "gpu") gpu = await startGpu()
   if (!gpu && boot.paint === "worker" && canWorker) await startWorker(boot)
   else if (!gpu && boot.ws) connectFrames(boot.ws)
