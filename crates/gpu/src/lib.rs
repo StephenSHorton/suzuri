@@ -770,6 +770,35 @@ mod tests {
     }
 
     #[test]
+    fn a_new_face_draws_every_glyph_again_and_a_colour_does_not() {
+        let g = headless();
+        let look = |face: Option<&str>, page: u8| Style {
+            void: [0; 4],
+            page: [page, 0, 0, 255],
+            selection: [0; 4],
+            px: 12.0,
+            cw: 7.0,
+            ch: 14.0,
+            base: 11.0,
+            dpr: 2.0,
+            face: face.map(Into::into),
+        };
+        let generation = || g.sh.st.lock().style_gen;
+        g.style(look(None, 0));
+        let first = generation();
+        g.style(look(None, 0));
+        assert_eq!(generation(), first, "the same look keeps the glyphs");
+        g.style(look(None, 9));
+        assert_eq!(generation(), first, "a colour keeps the glyphs");
+        g.style(look(Some("Menlo"), 9));
+        assert_eq!(generation(), first + 1, "a face draws them again");
+        g.style(look(Some("SF Mono"), 9));
+        assert_eq!(generation(), first + 2);
+        g.style(look(None, 9));
+        assert_eq!(generation(), first + 3, "back to the bundled face");
+    }
+
+    #[test]
     fn a_stale_report_is_dropped() {
         let n = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&n);
