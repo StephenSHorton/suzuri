@@ -60,10 +60,13 @@ pub(crate) struct Panes {
     /// Panes on a shell another program keeps (Hearth's open_kept): closing
     /// one lets go of the shell, it never ends it.
     borrowed: Mutex<std::collections::HashSet<u32>>,
-    /// RSZ_PAINT=gpu: the latest ack the painter gave a pane before the
-    /// pane was in `map` (its first frame can be painted while its shell is
-    /// still starting); `insert` hands it over. Locked only under `map`.
-    early_acks: Mutex<HashMap<u32, u32>>,
+    /// RSZ_PAINT=gpu: each pane still opening (its painter hook is set,
+    /// its shell not yet in `map`), with the latest ack the painter gave it
+    /// meanwhile (its first frame can be painted while its shell is still
+    /// starting); `insert` hands it over. An id is here only while it
+    /// opens: an ack for one that is neither here nor in `map` (a late
+    /// report after the pane went) is dropped. Locked only under `map`.
+    early_acks: Mutex<HashMap<u32, Option<u32>>>,
 }
 
 impl Panes {
@@ -75,8 +78,22 @@ impl Panes {
         }
     }
 
+    /// Pane `id` is opening with a painter hook: acks may come before it is
+    /// in the map (ack_or_hold holds them for insert). Its open failing
+    /// must call `forget` or `not_opening`.
+    fn opening(&self, id: u32) {
+        let _map = self.map.lock();
+        self.early_acks.lock().insert(id, None);
+    }
+
+    /// Pane `id` did not open after all: nothing held for it.
+    fn not_opening(&self, id: u32) {
+        let _map = self.map.lock();
+        self.early_acks.lock().remove(&id);
+    }
+
     /// Ack pane `id`'s frames up to `seq`, or hold the ack until the pane
-    /// is in the map (insert).
+    /// is in the map (insert) while it opens.
     fn ack_or_hold(&self, id: u32, seq: u32) {
         if let Some(p) = get_or_hold(&self.map, &self.early_acks, id, seq) {
             p.ack(seq);
@@ -117,24 +134,27 @@ impl Panes {
     }
 }
 
-/// Put `v` in `map` and take the ack held for `id`, under `map`'s lock.
+/// Put `v` in `map` and take the ack held for `id`, under `map`'s lock;
+/// `id` is opening no more.
 fn insert_taking_held<V>(
     map: &Mutex<HashMap<u32, V>>,
-    held: &Mutex<HashMap<u32, u32>>,
+    held: &Mutex<HashMap<u32, Option<u32>>>,
     id: u32,
     v: V,
 ) -> Option<u32> {
     let mut m = map.lock();
     m.insert(id, v);
-    held.lock().remove(&id)
+    held.lock().remove(&id).flatten()
 }
 
-/// `id`'s entry, to ack outside the lock; else hold `seq` (the latest wins)
-/// for insert_taking_held. One `map` lock spans the look and the hold, so
-/// an ack is never lost between them.
+/// `id`'s entry, to ack outside the lock; else, while `id` is opening
+/// (in `held`), hold `seq` (the latest wins) for insert_taking_held. An id
+/// in neither is gone: its ack is dropped, so nothing is kept for it. One
+/// `map` lock spans the look and the hold, so an ack is never lost between
+/// them.
 fn get_or_hold<V: Clone>(
     map: &Mutex<HashMap<u32, V>>,
-    held: &Mutex<HashMap<u32, u32>>,
+    held: &Mutex<HashMap<u32, Option<u32>>>,
     id: u32,
     seq: u32,
 ) -> Option<V> {
@@ -142,7 +162,9 @@ fn get_or_hold<V: Clone>(
     match m.get(&id) {
         Some(v) => Some(v.clone()),
         None => {
-            held.lock().insert(id, seq);
+            if let Some(h) = held.lock().get_mut(&id) {
+                *h = Some(seq);
+            }
             None
         }
     }
@@ -247,7 +269,7 @@ fn pane_open(
         if let Some(p) = &paint {
             p.remove(&painters);
         }
-        panes.early_acks.lock().remove(&id);
+        panes.not_opening(id);
         e
     };
     // A pane split from another starts in that pane's cwd (Go suzuri's cwd.go).
@@ -367,7 +389,7 @@ fn pane_attach(
         if let Some(p) = &paint {
             p.remove(&painters);
         }
-        panes.early_acks.lock().remove(&id);
+        panes.not_opening(id);
         e
     };
     let k = keeper::Kept::attach(&dir, id, sink).map_err(|e| fail(e.to_string()))?;
@@ -422,7 +444,7 @@ fn pane_borrow(
         if let Some(p) = &paint {
             p.remove(&painters);
         }
-        panes.early_acks.lock().remove(&id);
+        panes.not_opening(id);
         e
     };
     let mut k = keeper::Kept::attach_sock(&sock, sink).map_err(|e| fail(e.to_string()))?;
@@ -498,14 +520,20 @@ fn gpu_hook(
     on_frame: &Channel<InvokeResponseBody>,
 ) -> Option<Arc<gpu::PanePaint>> {
     let pr = Arc::clone(panes);
-    painters
+    // Opening first: the painter may ack the pane's first frame at once.
+    panes.opening(id);
+    let paint = painters
         .pane(
             webview.label(),
             id,
             on_frame,
             Arc::new(move |seq| pr.ack_or_hold(id, seq)),
         )
-        .map(Arc::new)
+        .map(Arc::new);
+    if paint.is_none() {
+        panes.not_opening(id);
+    }
+    paint
 }
 
 /// Where a pane's events go: frames to the socket (or its Channel), the
@@ -583,10 +611,12 @@ fn pane_sink(
                 {
                     r.shell_lost();
                 }
-                panes_ref.forget(id);
+                // Out of the painter first: an ack it still gives is
+                // for an id `forget` then drops (Panes::ack_or_hold).
                 if let Some(p) = &paint {
                     p.remove(&app.state::<gpu::Painters>());
                 }
+                panes_ref.forget(id);
                 on_frame.send(json(&Msg::Exit { code }))
             }
             Out::Notice(n) => {
@@ -825,8 +855,8 @@ fn pane_close(panes: State<'_, Arc<Panes>>, painters: State<'_, gpu::Painters>, 
         // pane goes now, as no exit will come for it.
         p.close();
         if panes.borrowed.lock().remove(&id) {
-            panes.forget(id);
             painters.forget_pane(id);
+            panes.forget(id);
         }
     }
 }
@@ -1592,7 +1622,11 @@ mod tests {
         use parking_lot::Mutex;
         use std::collections::HashMap;
         let map: Mutex<HashMap<u32, &str>> = Mutex::default();
-        let held: Mutex<HashMap<u32, u32>> = Mutex::default();
+        let held: Mutex<HashMap<u32, Option<u32>>> = Mutex::default();
+        // Panes 7, 8 and 9 are opening.
+        for id in [7, 8, 9] {
+            held.lock().insert(id, None);
+        }
         // The painter acks frames 1 and 2 while the shell is starting.
         assert_eq!(get_or_hold(&map, &held, 7, 1), None);
         assert_eq!(get_or_hold(&map, &held, 7, 2), None);
@@ -1606,6 +1640,24 @@ mod tests {
         assert_eq!(held.lock().get(&7), None);
         assert_eq!(insert_taking_held(&map, &held, 8, "eight"), Some(5));
         assert_eq!(insert_taking_held(&map, &held, 9, "nine"), None);
+        assert!(held.lock().is_empty());
+    }
+
+    #[test]
+    fn a_late_ack_for_a_gone_pane_is_not_kept() {
+        use super::{get_or_hold, insert_taking_held};
+        use parking_lot::Mutex;
+        use std::collections::HashMap;
+        let map: Mutex<HashMap<u32, &str>> = Mutex::default();
+        let held: Mutex<HashMap<u32, Option<u32>>> = Mutex::default();
+        // Pane 7 opened and has gone (out of both): the painter's late
+        // report of its last frame is dropped, not held.
+        assert_eq!(get_or_hold(&map, &held, 7, 40), None);
+        assert!(held.lock().is_empty());
+        // A pane opening later under the same id (a kept shell attached
+        // again) starts clean, with no stale seq.
+        held.lock().insert(7, None);
+        assert_eq!(insert_taking_held(&map, &held, 7, "seven"), None);
     }
 
     #[test]
