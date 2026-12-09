@@ -554,15 +554,24 @@ impl Gpu {
     /// page again and call [`Gpu::close`] on the main thread to take the
     /// painter's view out of the window. A later call replaces an earlier
     /// hook that has not run.
-    pub fn on_failed(&self, f: Failed) {
+    ///
+    /// True when the painter had failed already and `f` has run, here,
+    /// before this returns: the caller that is still setting the painter up
+    /// can give up on it rather than hand it to a page.
+    #[must_use = "true: the painter had failed already and the hook has run"]
+    pub fn on_failed(&self, f: Failed) -> bool {
         let mut hook = self.sh.on_failed.lock();
         let failed = self.sh.st.lock().failed.clone();
         match failed {
             Some(why) => {
                 drop(hook);
                 f(why);
+                true
             }
-            None => *hook = Some(f),
+            None => {
+                *hook = Some(f);
+                false
+            }
         }
     }
 
@@ -759,7 +768,7 @@ mod tests {
         assert!(seen.lock().is_empty());
         let told = Arc::new(Mutex::new(Vec::new()));
         let t = Arc::clone(&told);
-        g.on_failed(Box::new(move |why| t.lock().push(why)));
+        assert!(!g.on_failed(Box::new(move |why| t.lock().push(why))));
         g.sh.fail("gpu gone".into());
         g.sh.fail("again".into());
         assert_eq!(*seen.lock(), vec![7]);
@@ -768,12 +777,12 @@ mod tests {
         // Later frames are answered at once.
         g.frame(1, &frame(8)).unwrap();
         assert_eq!(*seen.lock(), vec![7, 8]);
-        // A hook set after the failure runs at once.
         let late = Arc::new(AtomicUsize::new(0));
         let l = Arc::clone(&late);
-        g.on_failed(Box::new(move |_| {
+        // A hook set after the failure runs at once, and says so.
+        assert!(g.on_failed(Box::new(move |_| {
             l.fetch_add(1, Ordering::SeqCst);
-        }));
+        })));
         assert_eq!(late.load(Ordering::SeqCst), 1);
     }
 }

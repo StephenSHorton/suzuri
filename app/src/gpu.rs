@@ -298,7 +298,9 @@ pub(crate) fn trace_write(id: u32, len: usize) {
 // ---- commands -------------------------------------------------------------
 
 /// Put a painter under this window's page. The page awaits it before it
-/// opens a pane; on an error it paints on its canvases as usual.
+/// opens a pane; on an error it paints on its canvases as usual. A painter
+/// that failed before this answers is an error too (the page listens for
+/// gpu-failed before it calls this, for one that fails just after).
 #[tauri::command]
 pub(crate) async fn gpu_start(
     app: tauri::AppHandle,
@@ -461,7 +463,9 @@ pub(crate) fn painter_failed(app: &tauri::AppHandle, label: &str, reason: &str) 
 #[cfg(feature = "gpu-paint")]
 mod native {
     use super::Painters;
+    use parking_lot::Mutex;
     use rsz_gpu::Gpu;
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri::{Manager, Webview};
@@ -494,6 +498,22 @@ mod native {
             .get(path.to_string())
             .map(|a| a.bytes)
             .ok_or_else(|| format!("the font {path} is not in the app's assets"))
+    }
+
+    /// The end of a start: when the painter had failed already (its hook
+    /// ran in on_failed, moving it from `windows` to `failed`), take it out
+    /// of `failed` too, for the caller to release; the page is told the
+    /// start failed and never paints with it, so no gpu_released will come.
+    pub(super) fn settle_start<V>(
+        failed: &Mutex<HashMap<String, V>>,
+        label: &str,
+        failed_already: bool,
+    ) -> Option<V> {
+        if failed_already {
+            failed.lock().remove(label)
+        } else {
+            None
+        }
     }
 
     pub(super) async fn start(
@@ -541,9 +561,17 @@ mod native {
         // at once, here, if the painter already failed.
         let app2 = app.clone();
         let label2 = label.clone();
-        gpu.on_failed(Box::new(move |reason| {
+        let failed_already = gpu.on_failed(Box::new(move |reason| {
             super::painter_failed(&app2, &label2, &reason)
         }));
+        // It failed before it ever painted (the render thread gave up while
+        // it set up): painter_failed has run, here, and its gpu-failed may
+        // come before the page listens. Not a start: the page keeps painting
+        // on its canvases, and the frames stay its own.
+        if let Some(p) = settle_start(&painters.failed, &label, failed_already) {
+            p.release();
+            return Err("the native painter failed as it started".into());
+        }
         // The window: going away takes its painter with it; a resize or a
         // move to a screen with another backing scale gives the painter
         // its new surface size at once (the page's layout key covers the
@@ -639,6 +667,20 @@ mod tests {
         assert_eq!(v["id"], 3);
         assert_eq!(v["seq"], 9);
         assert_eq!(v["history"], 6);
+    }
+
+    #[cfg(feature = "gpu-paint")]
+    #[test]
+    fn a_painter_that_failed_as_it_started_is_not_started() {
+        use super::native::settle_start;
+        let failed = Mutex::new(HashMap::from([("main".to_string(), "painter")]));
+        // Not failed: started, and nothing taken.
+        assert_eq!(settle_start(&failed, "main", false), None);
+        assert_eq!(failed.lock().len(), 1);
+        // Failed already (its hook moved it to `failed`): taken back out,
+        // for gpu_start to release it and answer Err.
+        assert_eq!(settle_start(&failed, "main", true), Some("painter"));
+        assert!(failed.lock().is_empty());
     }
 
     #[test]

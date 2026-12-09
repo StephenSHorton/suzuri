@@ -221,12 +221,38 @@ function gpuPanes() {
 // Something may have moved or restyled a pane: sync on the next frame.
 const gpuChanged = () => gpuSync?.schedule()
 async function startGpu() {
+  // If the painter fails after it started, the page paints again. Listen
+  // before it starts: a render thread that gives up while it sets up sends
+  // gpu-failed at once. The event is sent to this webview; the label check
+  // keeps another window's failure from reaching this page however
+  // listen() filters. Until this page is in gpu mode a failure is only
+  // noted, and startGpu hands painting back itself.
+  const me = window.__TAURI__.webview?.getCurrentWebview?.().label
+  let starting = true
+  let failedEarly = null
+  let unlisten
   try {
+    unlisten = await window.__TAURI__.event.listen("gpu-failed", (e) => {
+      const { label, reason } = e.payload || {}
+      if (me && label && label !== me) return
+      if (starting) failedEarly ??= String(reason)
+      else stopGpu(String(reason))
+    })
+  } catch (e) {
+    // No way to hear of a failure: blank panes then. The page paints.
+    log("gpu painter off: no gpu-failed listener:", String(e))
+    return false
+  }
+  try {
+    // Err too when the painter failed before this answered.
     await invoke("gpu_start", { font: new URL(gohuUrl, location.href).pathname })
   } catch (e) {
+    starting = false
+    unlisten()
     log("gpu painter off:", String(e))
     return false
   }
+  gpuStops.push(unlisten)
   document.documentElement.classList.add("gpu")
   gpuSync = gpuSyncer(
     { style: gpuStyle, panes: gpuPanes, innerHeight: () => innerHeight, dpr: () => window.devicePixelRatio || 1 },
@@ -271,17 +297,24 @@ async function startGpu() {
     dprQuery?.removeEventListener("change", onDpr)
     document.removeEventListener("visibilitychange", onVisible)
   })
-  // If the painter fails after it started, the page paints again.
-  // The event is sent to this webview; the label check keeps another
-  // window's failure from reaching this page however listen() filters.
-  const me = window.__TAURI__.webview?.getCurrentWebview?.().label
-  window.__TAURI__.event.listen("gpu-failed", (e) => {
-    const { label, reason } = e.payload || {}
-    if (me && label && label !== me) return
-    stopGpu(String(reason))
-  }).then((un) => gpuStops.push(un))
+  starting = false
+  // It failed after gpu_start answered but before this page was in gpu
+  // mode (no pane is open yet): undo, hand back, and paint on canvases.
+  if (failedEarly != null) {
+    log("gpu painter failed as it started, the page paints:", failedEarly)
+    undoGpu()
+    await invoke("gpu_released").catch((e) => log("gpu_released", String(e)))
+    return false
+  }
   gpuChanged()
   return true
+}
+// What startGpu set up, undone.
+function undoGpu() {
+  gpuSync?.stop()
+  gpuSync = null
+  for (const stop of gpuStops.splice(0)) stop()
+  document.documentElement.classList.remove("gpu")
 }
 // The painter failed (app/src/gpu.rs painter_failed; its view is out of
 // the window already): every view paints its own frames again, then each
@@ -290,10 +323,7 @@ async function stopGpu(reason) {
   if (!gpu) return
   log("gpu painter failed, the page paints:", reason)
   gpu = false
-  gpuSync?.stop()
-  gpuSync = null
-  for (const stop of gpuStops.splice(0)) stop()
-  document.documentElement.classList.remove("gpu")
+  undoGpu()
   const panes = everyPane()
   for (const p of panes) p.view.paintHere((c) => (p.screen = new Screen(c, window.devicePixelRatio || 1)))
   // The page painter's own transport: the frame socket, when Rust has one.
