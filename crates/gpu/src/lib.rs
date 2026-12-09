@@ -902,4 +902,21 @@ mod tests {
         })));
         assert_eq!(late.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn closing_a_healthy_painter_reports_its_frames() {
+        // Native painting turned off (app gpu_stop): a painter that never
+        // failed is closed while it holds a frame, and frames keep coming
+        // until the page takes painting back. None may wait on an ack.
+        let g = headless();
+        let seen = pane(&g, 1);
+        drawing(&g);
+        g.frame(1, &frame(3)).unwrap();
+        assert!(seen.lock().is_empty());
+        g.close();
+        assert_eq!(*seen.lock(), vec![3]);
+        assert!(g.failed().is_none());
+        g.frame(1, &frame(4)).unwrap();
+        assert_eq!(*seen.lock(), vec![3, 4]);
+    }
 }

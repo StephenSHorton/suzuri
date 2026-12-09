@@ -4,7 +4,7 @@
 // (react/Settings.jsx); node's tests import this file.
 
 // Every part of the window, page by page, in the order they show.
-export const LOOK_PARTS = ["theme", "mode", "font", "size", "text_size", "cursor"]
+export const LOOK_PARTS = ["theme", "mode", "rain", "font", "size", "text_size", "cursor", "paint"]
 export const SESSION_PARTS = ["new_tab_profile", "notice", "animate_unfocused", "restore_sessions", "profiles"]
 export const ALL_PARTS = [...LOOK_PARTS, ...SESSION_PARTS]
 
@@ -17,10 +17,12 @@ export const TERMINAL_PARTS = ["font", "size", "cursor", "new_tab_profile", "pro
 export const PART_KEYS = {
   theme: "ui_theme",
   mode: "ui_mode",
+  rain: "shell_ambient",
   font: "font_face",
   size: "font_size_px",
   text_size: "ui_text_size",
   cursor: "cursor",
+  paint: "paint",
   new_tab_profile: "active_profile",
   notice: "notice_position",
   animate_unfocused: "animate_unfocused",

@@ -1,4 +1,4 @@
-// RSZ_PAINT=gpu (app/src/gpu.rs): what the page tells the native painter,
+// Native painting (app/src/gpu.rs): what the page tells the native painter,
 // sent only when it changes and only when something could have changed it.
 // No polling: app.js calls schedule() from the events that move or restyle
 // panes (resize observers, the html element's attributes, a pixel-ratio

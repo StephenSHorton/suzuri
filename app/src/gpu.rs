@@ -1,18 +1,20 @@
-//! RSZ_PAINT=gpu: each window's panes are painted natively by rsz-gpu, under
-//! a see-through page, instead of on the page's canvases (macOS only; off by
-//! default). The page keeps its views in "external" paint mode, as with the
-//! paint worker: it measures cells, places the cursor and handles every
-//! key, pointer and IME event, while frames go to the painter here and
+//! Native painting: each window's panes are painted natively by rsz-gpu,
+//! under a see-through page, instead of on the page's canvases (macOS; on
+//! by default, Settings › Look › Native painting turns it off, RSZ_PAINT
+//! overrides that, see [`mode`]). The page keeps its views in "external"
+//! paint mode, as with the paint worker: it measures cells, places the
+//! cursor and handles every key, pointer and IME event, while frames go to the painter here and
 //! never to the page. Once a frame is on screen the painter acks it to the
 //! pane and sends the page a `painted` message with its header.
 //!
 //! The page reports its look (gpu_style), where each pane is (gpu_layout)
 //! and whether it can be seen (gpu_visible).
 //!
-//! The painter is built only with the `gpu-paint` cargo feature
-//! (`cargo build -p suzuri --features gpu-paint`), so a default build links
-//! no wgpu. Without it RSZ_PAINT=gpu is logged once and the page paints as
-//! usual; the commands below stay registered and do nothing.
+//! The painter is built with the `gpu-paint` cargo feature (default), on a
+//! macOS target only (build.rs's `gpu_paint` cfg), so Windows, Linux and a
+//! `--no-default-features` build link no wgpu. There RSZ_PAINT=gpu is logged
+//! once and the page paints as usual; the commands below stay registered
+//! and do nothing.
 //!
 //! If the painter fails after it started ([`painter_failed`]) the window
 //! goes back to page painting: the view comes out, the webview paints its
@@ -27,9 +29,55 @@ use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{State, Webview};
 
-/// RSZ_PAINT=gpu, on a system that has the painter.
+/// This build has the native painter: the gpu-paint feature (default) on
+/// macOS (build.rs sets the `gpu_paint` cfg).
+pub(crate) const AVAILABLE: bool = cfg!(gpu_paint);
+
+/// How a window's panes are painted, as the page's boot.paint: "gpu" (the
+/// native painter), "worker" (paint-worker.js) or "main" (the page, in
+/// requestAnimationFrame). `env` is RSZ_PAINT, which overrides `setting`
+/// (the `paint` key: "native" or "page") for benches: gpu, worker, or page
+/// (also main). Without a painter in the build, "gpu" is "main".
+pub(crate) fn mode(env: Option<&str>, setting: &str, available: bool) -> &'static str {
+    let native = match env {
+        Some("gpu") => true,
+        Some("worker") => return "worker",
+        Some("page" | "main") => false,
+        _ => setting == "native",
+    };
+    if native && available { "gpu" } else { "main" }
+}
+
+/// RSZ_PAINT, when set.
+fn env_paint() -> Option<String> {
+    std::env::var("RSZ_PAINT").ok()
+}
+
+/// This process's painting now: RSZ_PAINT, else the settings file.
+pub(crate) fn current_mode() -> &'static str {
+    let env = env_paint();
+    if env.is_none() && !AVAILABLE {
+        return "main";
+    }
+    let cfg = crate::config::load();
+    let setting = cfg
+        .get("paint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("native");
+    if env.as_deref() == Some("gpu") && !AVAILABLE {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            log::warn!(
+                "RSZ_PAINT=gpu: this build has no native painter (macOS, with the gpu-paint feature); the page paints"
+            )
+        });
+    }
+    mode(env.as_deref(), setting, AVAILABLE)
+}
+
+/// The native painter, now (see [`current_mode`]).
 pub(crate) fn wanted() -> bool {
-    cfg!(target_os = "macos") && std::env::var("RSZ_PAINT").is_ok_and(|v| v == "gpu")
+    current_mode() == "gpu"
 }
 
 /// Hands a pane's ack to the pane (main.rs Panes::ack_or_hold: an ack that
@@ -40,7 +88,7 @@ pub(crate) type Ack = Arc<dyn Fn(u32) + Send + Sync>;
 
 /// How long a `painted` message may go unconfirmed before the next one is
 /// sent anyway (a page that missed one must not freeze its cursor).
-#[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
+#[cfg_attr(not(gpu_paint), allow(dead_code))]
 const PAINTED_STALE: Duration = Duration::from_secs(1);
 
 /// One pane's `painted` messages to the page: one in flight at a time, the
@@ -64,7 +112,7 @@ impl<H> Default for Pacer<H> {
     }
 }
 
-#[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
+#[cfg_attr(not(gpu_paint), allow(dead_code))]
 impl<H> Pacer<H> {
     /// A new header: Some to send now, None when it waits (replacing any
     /// header that waited before it).
@@ -120,7 +168,7 @@ impl Slot {
         let _ = self.ch.send(InvokeResponseBody::Json(body));
     }
 
-    #[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
+    #[cfg_attr(not(gpu_paint), allow(dead_code))]
     fn offer(&self, m: PaintedMsg) {
         let out = self.pacer.lock().offer(m, Instant::now());
         if let Some(m) = out {
@@ -142,11 +190,11 @@ impl Slot {
 /// slot, by pane id.
 #[derive(Default)]
 pub(crate) struct Painters {
-    #[cfg(feature = "gpu-paint")]
+    #[cfg(gpu_paint)]
     windows: Mutex<HashMap<String, native::Painter>>,
     /// Painters that failed, until their page has gone back to painting
     /// (gpu_released).
-    #[cfg(feature = "gpu-paint")]
+    #[cfg(gpu_paint)]
     failed: Mutex<HashMap<String, native::Painter>>,
     slots: Mutex<HashMap<u32, Arc<Slot>>>,
 }
@@ -155,7 +203,7 @@ impl Painters {
     /// A pane opening in window `label`: its painter hook, when the window
     /// has a painter. Call before the pane's shell starts (its first frame
     /// may come before the shell is in the map; `ack` holds it).
-    #[cfg_attr(not(feature = "gpu-paint"), allow(unused_variables))]
+    #[cfg_attr(not(gpu_paint), allow(unused_variables))]
     pub(crate) fn pane(
         &self,
         label: &str,
@@ -163,7 +211,7 @@ impl Painters {
         ch: &Channel<InvokeResponseBody>,
         ack: Ack,
     ) -> Option<PanePaint> {
-        #[cfg(feature = "gpu-paint")]
+        #[cfg(gpu_paint)]
         {
             let painter = self.windows.lock().get(label).cloned()?;
             let slot = Arc::new(Slot {
@@ -191,7 +239,7 @@ impl Painters {
             );
             Some(PanePaint { painter, id })
         }
-        #[cfg(not(feature = "gpu-paint"))]
+        #[cfg(not(gpu_paint))]
         None
     }
 
@@ -199,7 +247,7 @@ impl Painters {
     /// painter.
     pub(crate) fn forget_pane(&self, id: u32) {
         self.slots.lock().remove(&id);
-        #[cfg(feature = "gpu-paint")]
+        #[cfg(gpu_paint)]
         {
             let all: Vec<native::Painter> = self
                 .windows
@@ -217,16 +265,16 @@ impl Painters {
 
 /// What a pane's sink holds when its window has a painter. Uninhabited
 /// without the `gpu-paint` feature, so `Option<PanePaint>` is always None.
-#[cfg(feature = "gpu-paint")]
+#[cfg(gpu_paint)]
 pub(crate) struct PanePaint {
     painter: native::Painter,
     id: u32,
 }
-#[cfg(not(feature = "gpu-paint"))]
+#[cfg(not(gpu_paint))]
 pub(crate) enum PanePaint {}
 
 /// What became of a frame handed to [`PanePaint::frame`].
-#[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
+#[cfg_attr(not(gpu_paint), allow(dead_code))]
 pub(crate) enum Routed {
     /// The painter took it.
     Painter,
@@ -238,7 +286,7 @@ pub(crate) enum Routed {
 
 impl PanePaint {
     pub(crate) fn frame(&self, bytes: &[u8]) -> Routed {
-        #[cfg(feature = "gpu-paint")]
+        #[cfg(gpu_paint)]
         {
             if !self.painter.routed() {
                 return Routed::Page;
@@ -248,7 +296,7 @@ impl PanePaint {
                 Err(e) => Routed::Refused(e.to_string()),
             }
         }
-        #[cfg(not(feature = "gpu-paint"))]
+        #[cfg(not(gpu_paint))]
         {
             let _ = bytes;
             match *self {}
@@ -257,12 +305,12 @@ impl PanePaint {
 
     /// The pane's shell did not start, or it exited.
     pub(crate) fn remove(&self, painters: &Painters) {
-        #[cfg(feature = "gpu-paint")]
+        #[cfg(gpu_paint)]
         {
             painters.slots.lock().remove(&self.id);
             self.painter.gpu.remove_pane(self.id);
         }
-        #[cfg(not(feature = "gpu-paint"))]
+        #[cfg(not(gpu_paint))]
         {
             let _ = painters;
             match *self {}
@@ -274,24 +322,24 @@ impl PanePaint {
 
 /// RSZ_GPU_TRACE: a frame left pane `id`'s core.
 pub(crate) fn trace_out(id: u32) {
-    #[cfg(feature = "gpu-paint")]
+    #[cfg(gpu_paint)]
     if rsz_gpu::tracing() {
         rsz_gpu::trace(format_args!("{:.1} out pane={id}", rsz_gpu::now_ms()));
     }
-    #[cfg(not(feature = "gpu-paint"))]
+    #[cfg(not(gpu_paint))]
     let _ = id;
 }
 
 /// RSZ_GPU_TRACE: the page wrote `len` bytes to pane `id`.
 pub(crate) fn trace_write(id: u32, len: usize) {
-    #[cfg(feature = "gpu-paint")]
+    #[cfg(gpu_paint)]
     if rsz_gpu::tracing() {
         rsz_gpu::trace(format_args!(
             "{:.1} write pane={id} len={len}",
             rsz_gpu::now_ms()
         ));
     }
-    #[cfg(not(feature = "gpu-paint"))]
+    #[cfg(not(gpu_paint))]
     let _ = (id, len);
 }
 
@@ -309,27 +357,47 @@ pub(crate) async fn gpu_start(
     font: String,
 ) -> Result<(), String> {
     if !wanted() {
-        return Err("RSZ_PAINT is not gpu, or this system has no native painter".into());
+        return Err(
+            "native painting is off (Settings › Look, or RSZ_PAINT), or this build has no native painter"
+                .into(),
+        );
     }
-    #[cfg(feature = "gpu-paint")]
+    #[cfg(gpu_paint)]
     {
         native::start(app, webview, painters.inner(), font).await
     }
-    #[cfg(not(feature = "gpu-paint"))]
+    #[cfg(not(gpu_paint))]
     {
         let _ = (app, webview, painters, font);
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            log::warn!(
-                "RSZ_PAINT=gpu: this build has no native painter (build with --features gpu-paint); the page paints"
-            )
-        });
-        Err("this build has no native painter (the gpu-paint feature is off)".into())
+        Err("this build has no native painter".into())
+    }
+}
+
+/// Native painting was turned off (Settings › Look, here or in another
+/// window or program): this window's painter steps aside and the page
+/// paints again, through the same hand-back as a failure (gpu-failed with
+/// `off`, then gpu_released). True when it did; false when painting is
+/// still native (RSZ_PAINT=gpu wins over the setting) or there was no
+/// painter. Turning it back on takes a new window: each open pane holds
+/// its painter from when it opened.
+#[tauri::command]
+pub(crate) fn gpu_stop(app: tauri::AppHandle, webview: Webview) -> bool {
+    if wanted() {
+        return false;
+    }
+    #[cfg(gpu_paint)]
+    {
+        hand_back(&app, webview.label(), "turned off in Settings", true)
+    }
+    #[cfg(not(gpu_paint))]
+    {
+        let _ = (app, webview);
+        false
     }
 }
 
 #[derive(Deserialize)]
-#[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
+#[cfg_attr(not(gpu_paint), allow(dead_code))]
 pub(crate) struct StyleIn {
     void: [u8; 4],
     page: [u8; 4],
@@ -348,7 +416,7 @@ pub(crate) struct StyleIn {
 
 #[tauri::command]
 pub(crate) fn gpu_style(webview: Webview, painters: State<'_, Painters>, style: StyleIn) {
-    #[cfg(feature = "gpu-paint")]
+    #[cfg(gpu_paint)]
     if let Some(p) = painters.windows.lock().get(webview.label()).cloned() {
         let s = style;
         p.gpu.style(rsz_gpu::Style {
@@ -363,12 +431,12 @@ pub(crate) fn gpu_style(webview: Webview, painters: State<'_, Painters>, style: 
             face: (!s.bundled && !s.face.is_empty()).then(|| s.face.as_str().into()),
         });
     }
-    #[cfg(not(feature = "gpu-paint"))]
+    #[cfg(not(gpu_paint))]
     let _ = (webview, painters, style);
 }
 
 #[derive(Deserialize)]
-#[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
+#[cfg_attr(not(gpu_paint), allow(dead_code))]
 pub(crate) struct PlaceIn {
     id: u32,
     fill: [f32; 4],
@@ -384,7 +452,7 @@ pub(crate) fn gpu_layout(
     panes: Vec<PlaceIn>,
     inner_height: f32,
 ) {
-    #[cfg(feature = "gpu-paint")]
+    #[cfg(gpu_paint)]
     if let Some(p) = painters.windows.lock().get(webview.label()).cloned() {
         let places: Vec<rsz_gpu::Place> = panes
             .iter()
@@ -396,17 +464,17 @@ pub(crate) fn gpu_layout(
             .collect();
         p.gpu.layout(&places, inner_height);
     }
-    #[cfg(not(feature = "gpu-paint"))]
+    #[cfg(not(gpu_paint))]
     let _ = (webview, painters, panes, inner_height);
 }
 
 #[tauri::command]
 pub(crate) fn gpu_visible(webview: Webview, painters: State<'_, Painters>, on: bool) {
-    #[cfg(feature = "gpu-paint")]
+    #[cfg(gpu_paint)]
     if let Some(p) = painters.windows.lock().get(webview.label()).cloned() {
         p.gpu.set_visible(on);
     }
-    #[cfg(not(feature = "gpu-paint"))]
+    #[cfg(not(gpu_paint))]
     let _ = (webview, painters, on);
 }
 
@@ -425,11 +493,11 @@ pub(crate) fn gpu_painted_seen(painters: State<'_, Painters>, id: u32) {
 /// once this answers.
 #[tauri::command]
 pub(crate) fn gpu_released(webview: Webview, painters: State<'_, Painters>) {
-    #[cfg(feature = "gpu-paint")]
+    #[cfg(gpu_paint)]
     if let Some(p) = painters.failed.lock().remove(webview.label()) {
         p.release();
     }
-    #[cfg(not(feature = "gpu-paint"))]
+    #[cfg(not(gpu_paint))]
     let _ = (webview, painters);
 }
 
@@ -445,14 +513,26 @@ pub(crate) fn gpu_released(webview: Webview, painters: State<'_, Painters>) {
 /// views, still in external mode, never get a frame they can't take. The
 /// page then removes html.gpu, remounts its views to paint themselves and
 /// asks every pane for a full frame.
-#[cfg(feature = "gpu-paint")]
+#[cfg(gpu_paint)]
 pub(crate) fn painter_failed(app: &tauri::AppHandle, label: &str, reason: &str) {
+    hand_back(app, label, reason, false);
+}
+
+/// Window `label`'s painter out, the page painting again: a failure
+/// ([`painter_failed`]) or native painting turned off (`off`, gpu_stop).
+/// False when the window had no running painter.
+#[cfg(gpu_paint)]
+fn hand_back(app: &tauri::AppHandle, label: &str, reason: &str, off: bool) -> bool {
     use tauri::{Emitter, Manager};
     let painters = app.state::<Painters>();
     let Some(p) = painters.windows.lock().remove(label) else {
-        return; // gone already (closed, or failed before)
+        return false; // gone already (closed, failed or turned off before)
     };
-    log::warn!("gpu painter in {label} failed, the page paints again: {reason}");
+    if off {
+        log::info!("gpu painter in {label} {reason}, the page paints");
+    } else {
+        log::warn!("gpu painter in {label} failed, the page paints again: {reason}");
+    }
     painters.failed.lock().insert(label.to_string(), p.clone());
     let gpu = p.gpu.clone();
     if app.run_on_main_thread(move || gpu.close()).is_err() {
@@ -462,11 +542,12 @@ pub(crate) fn painter_failed(app: &tauri::AppHandle, label: &str, reason: &str) 
     let _ = app.emit_to(
         tauri::EventTarget::webview(label),
         "gpu-failed",
-        serde_json::json!({ "label": label, "reason": reason }),
+        serde_json::json!({ "label": label, "reason": reason, "off": off }),
     );
+    true
 }
 
-#[cfg(feature = "gpu-paint")]
+#[cfg(gpu_paint)]
 mod native {
     use super::Painters;
     use parking_lot::Mutex;
@@ -678,7 +759,7 @@ mod tests {
         assert_eq!(v["history"], 6);
     }
 
-    #[cfg(feature = "gpu-paint")]
+    #[cfg(gpu_paint)]
     #[test]
     fn a_painter_that_failed_as_it_started_is_not_started() {
         use super::native::settle_start;
@@ -695,10 +776,31 @@ mod tests {
     }
 
     #[test]
-    fn no_painter_without_rsz_paint() {
-        // SAFETY of the test: only reads the environment.
-        if std::env::var("RSZ_PAINT").is_err() {
-            assert!(!wanted());
-        }
+    fn native_by_default_where_there_is_a_painter() {
+        assert_eq!(mode(None, "native", true), "gpu");
+        assert_eq!(mode(None, "page", true), "main");
+        // No painter in the build (Windows, Linux, --no-default-features).
+        assert_eq!(mode(None, "native", false), "main");
+        assert_eq!(mode(Some("gpu"), "page", false), "main");
+    }
+
+    #[test]
+    fn rsz_paint_overrides_the_setting() {
+        assert_eq!(mode(Some("gpu"), "page", true), "gpu");
+        assert_eq!(mode(Some("page"), "native", true), "main");
+        assert_eq!(mode(Some("main"), "native", true), "main");
+        assert_eq!(mode(Some("worker"), "native", true), "worker");
+        assert_eq!(mode(Some("worker"), "native", false), "worker");
+        // Anything else: the setting decides.
+        assert_eq!(mode(Some(""), "native", true), "gpu");
+        assert_eq!(mode(Some("bogus"), "page", true), "main");
+    }
+
+    #[test]
+    fn the_painter_is_in_mac_builds_only() {
+        assert_eq!(
+            AVAILABLE,
+            cfg!(all(target_os = "macos", feature = "gpu-paint"))
+        );
     }
 }

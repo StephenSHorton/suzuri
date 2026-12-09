@@ -271,6 +271,12 @@ function LookPage({ cfg, meta, show, onSet, themeIcon }) {
           </SegmentedControl>
         </FieldRow>
       )}
+      {show.has("rain") && (
+        <FieldRow label="Rain" description="Falling code over the terminal, in the theme's colours.">
+          <Switch label="Rain" isLabelHidden
+            value={cfg.shell_ambient === "rain"} onChange={(on) => onSet({ shell_ambient: on ? "rain" : "none" })} />
+        </FieldRow>
+      )}
       {show.has("font") && (
         <Selector label="Font" options={opts(fonts)} value={cfg.font_face} hasSearch={fonts.length > 8}
           onChange={(v) => onSet({ font_face: v })} />
@@ -289,6 +295,12 @@ function LookPage({ cfg, meta, show, onSet, themeIcon }) {
           <SegmentedControl label="Cursor" value={cfg.cursor} onChange={(v) => onSet({ cursor: v })}>
             {(meta.cursors || []).map((id) => <SegmentedControlItem key={id} value={id} label={LABELS.cursors[id] || id} />)}
           </SegmentedControl>
+        </FieldRow>
+      )}
+      {show.has("paint") && meta.native_paint && (
+        <FieldRow label="Native painting" description="Draw the terminal with the GPU. Turn off to use the web painter; turning it back on applies to new windows.">
+          <Switch label="Native painting" isLabelHidden
+            value={cfg.paint !== "page"} onChange={(on) => onSet({ paint: on ? "native" : "page" })} />
         </FieldRow>
       )}
     </FormLayout>
@@ -312,7 +324,7 @@ function SessionPage({ cfg, meta, show, onSet, onProfiles, onAddProfile, selectL
               options={opts(meta.notice_positions, meta.notice_labels)} value={cfg.notice_position} onChange={(v) => onSet({ notice_position: v })} />
           )}
           {show.has("animate_unfocused") && (
-            <FieldRow label="Animate unfocused" description="Off: spinners rest while another app is in front.">
+            <FieldRow label="Animate unfocused" description="Off: spinners and rain rest while another app is in front.">
               <Switch label="Animate unfocused" isLabelHidden
                 value={cfg.animate_unfocused !== false} onChange={(on) => onSet({ animate_unfocused: on })} />
             </FieldRow>

@@ -60,7 +60,7 @@ pub(crate) struct Panes {
     /// Panes on a shell another program keeps (Hearth's open_kept): closing
     /// one lets go of the shell, it never ends it.
     borrowed: Mutex<std::collections::HashSet<u32>>,
-    /// RSZ_PAINT=gpu: each pane still opening (its painter hook is set,
+    /// Native painting: each pane still opening (its painter hook is set,
     /// its shell not yet in `map`), with the latest ack the painter gave it
     /// meanwhile (its first frame can be painted while its shell is still
     /// starting); `insert` hands it over. An id is here only while it
@@ -509,7 +509,7 @@ fn restore_forget() {
     }
 }
 
-/// RSZ_PAINT=gpu: pane `id`'s hook into its window's painter, if the
+/// Native painting: pane `id`'s hook into its window's painter, if the
 /// window has one. Its acks go through Panes::ack_or_hold, as the first can
 /// come before the pane is in the map.
 fn gpu_hook(
@@ -550,7 +550,7 @@ fn pane_sink(
         if matches!(o, Out::Frame(_)) {
             gpu::trace_out(id);
         }
-        // RSZ_PAINT=gpu: frames go to this window's painter, which acks each
+        // Native painting: frames go to this window's painter, which acks each
         // one to the pane once it is on screen and tells the page (gpu.rs);
         // once a failed painter has handed back, to the page as usual.
         let o = match (o, &paint) {
@@ -895,7 +895,12 @@ fn config_set(
 /// What the Settings screen offers and where the file is.
 #[tauri::command]
 fn config_meta() -> serde_json::Value {
-    config::meta()
+    let mut m = config::meta();
+    // Settings › Look shows Native painting only where there is a painter
+    // (macOS builds with gpu-paint). Here, not in rsz-settings' meta, which
+    // Hearth shares.
+    m["native_paint"] = gpu::AVAILABLE.into();
+    m
 }
 
 fn clip_write(text: &str) -> Result<(), String> {
@@ -1248,11 +1253,13 @@ struct Boot {
     home: String,
     /// Debug builds: RSZ_UI_TEST names a ui/selftest.js scenario to run.
     ui_test: String,
-    /// "main" (default): the UI thread paints in requestAnimationFrame.
-    /// RSZ_PAINT=worker: an OffscreenCanvas worker paints. It measured no
-    /// faster on the Mac or Windows and costs 65-100 MB (#289), so it is
-    /// opt-in.
-    paint: String,
+    /// "gpu": the native painter (gpu.rs; macOS, Settings › Look › Native
+    /// painting, on by default). "main": the UI thread paints in
+    /// requestAnimationFrame. RSZ_PAINT=worker: an OffscreenCanvas worker
+    /// paints. It measured no faster on the Mac or Windows and costs
+    /// 65-100 MB (#289), so it is opt-in. RSZ_PAINT=gpu or page overrides
+    /// the setting (gpu::mode).
+    paint: &'static str,
 }
 
 #[tauri::command]
@@ -1283,7 +1290,7 @@ fn boot(panes: State<'_, Arc<Panes>>) -> Boot {
         } else {
             String::new()
         },
-        paint: std::env::var("RSZ_PAINT").unwrap_or_else(|_| "main".into()),
+        paint: gpu::current_mode(),
     }
 }
 
@@ -1545,6 +1552,7 @@ fn main() {
             gpu::gpu_visible,
             gpu::gpu_painted_seen,
             gpu::gpu_released,
+            gpu::gpu_stop,
             pane_close,
             pane_select,
             pane_copy,
