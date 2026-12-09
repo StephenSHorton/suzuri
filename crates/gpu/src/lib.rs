@@ -44,6 +44,7 @@ use parking_lot::{Condvar, Mutex, ReentrantMutex};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub use grid::{FrameError, Header};
 
@@ -150,9 +151,29 @@ pub(crate) struct State {
     pub tickets: u64,
     /// When the oldest frame not yet on screen arrived (for the trace).
     pub since: Option<std::time::Instant>,
+    /// Since when the render thread has been waiting for a drawable, while
+    /// it is. macOS can make that wait last as long as the window stays
+    /// covered; past [`STALL`] frames are answered without it.
+    pub acquiring: Option<Instant>,
+    /// The watcher is waiting with no deadline (wake it through
+    /// Shared::stall when a wait for a drawable starts).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub watch_idle: bool,
 }
 
+/// How long the render thread may wait for a drawable before the frames
+/// waiting on it are answered unpainted, and later frames at once, until
+/// it gets one. A drawable normally comes within a refresh or two; a pane
+/// would otherwise sit on its 250 ms ack timeout.
+pub(crate) const STALL: Duration = Duration::from_millis(100);
+
 impl State {
+    /// The render thread has waited for a drawable for STALL or more.
+    pub(crate) fn stalled(&self, now: Instant) -> bool {
+        self.acquiring
+            .is_some_and(|a| now.saturating_duration_since(a) >= STALL)
+    }
+
     pub(crate) fn drawing(&self) -> bool {
         self.visible
             && self.size.0 > 0
@@ -220,11 +241,15 @@ pub fn now_ms() -> f64 {
 pub(crate) struct Shared {
     pub st: Mutex<State>,
     pub wake: Condvar,
+    /// Wakes the stall watcher (Shared::watch).
+    pub stall: Condvar,
     /// The app's hook for a failure (taken when it runs). Locked before st
     /// when both are, never while a report runs.
     pub on_failed: Mutex<Option<Failed>>,
 }
 
+// Only the render thread (macOS) and the tests use these.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Shared {
     /// Stop painting for good: report every unreported frame (so no pane
     /// waits on its ack), answer later frames at once, and tell the app.
@@ -239,6 +264,7 @@ impl Shared {
             st.dirty = false;
             st.since = None;
             self.wake.notify_all();
+            self.stall.notify_all();
             st.take_pending()
         };
         if tracing() {
@@ -260,6 +286,54 @@ pub struct Gpu {
     /// None only in tests, which run the painter's bookkeeping without a
     /// window.
     view: Option<Arc<mac::View>>,
+}
+
+// Only the render thread (macOS) and the tests use these.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Shared {
+    /// The stall watcher, on its own thread until the painter closes or
+    /// fails: once the render thread has waited STALL for one drawable,
+    /// answer every frame waiting on it (Gpu::frame answers later ones at
+    /// once until the wait ends). Without it a pane whose frame was taken
+    /// just before a long wait would sit on its ack timeout, and its page
+    /// would not hear of the frame. Asleep unless a wait is under way.
+    pub(crate) fn watch(&self) {
+        // The wait already answered for.
+        let mut released: Option<Instant> = None;
+        let mut st = self.st.lock();
+        loop {
+            if st.closed || st.failed.is_some() {
+                return;
+            }
+            match st.acquiring {
+                Some(a) if released != Some(a) => {
+                    let due = a + STALL;
+                    if Instant::now() < due {
+                        self.stall.wait_until(&mut st, due);
+                        continue;
+                    }
+                    released = Some(a);
+                    st.since = None;
+                    let done = st.take_pending();
+                    if !done.is_empty() {
+                        if tracing() {
+                            trace(format_args!(
+                                "{:.1} stalled frames={}",
+                                now_ms(),
+                                done.len()
+                            ));
+                        }
+                        parking_lot::MutexGuard::unlocked(&mut st, || report(done));
+                    }
+                }
+                _ => {
+                    st.watch_idle = true;
+                    self.stall.wait(&mut st);
+                    st.watch_idle = false;
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn report(done: Vec<Report>) {
@@ -285,8 +359,11 @@ impl Gpu {
                 failed: None,
                 tickets: 0,
                 since: None,
+                acquiring: None,
+                watch_idle: false,
             }),
             wake: Condvar::new(),
+            stall: Condvar::new(),
             on_failed: Mutex::new(None),
         })
     }
@@ -348,7 +425,10 @@ impl Gpu {
         let t = std::time::Instant::now();
         let mut st = self.sh.st.lock();
         let waited = t.elapsed().as_secs_f64() * 1000.0;
-        let drawing = st.drawing();
+        // Waiting on a drawable that is not coming: answer now (and
+        // anything still waiting), and draw it when one comes.
+        let stalled = st.stalled(t);
+        let drawing = st.drawing() && !stalled;
         st.tickets += 1;
         let ticket = st.tickets;
         let Some(p) = st.panes.get_mut(&id) else {
@@ -370,22 +450,23 @@ impl Gpu {
         };
         p.ticket = ticket;
         let seq = h.seq;
-        let now = if drawing {
+        let mut now = Vec::new();
+        if drawing {
             p.pending = Some((ticket, h));
             st.since.get_or_insert(t);
-            None
         } else {
-            Some((Arc::clone(&p.out), ticket, h))
-        };
+            now.push((Arc::clone(&p.out), ticket, h));
+            if stalled {
+                now.extend(st.take_pending());
+            }
+        }
         st.dirty = true;
         self.sh.wake.notify_one();
         drop(st);
         // Traced after the lock, so the trace's own writes are not counted
         // as time the painter held it.
         trace_in(id, waited, Some(seq), bytes.len());
-        if let Some(r) = now {
-            report(vec![r]);
-        }
+        report(now);
         Ok(())
     }
 
@@ -480,6 +561,7 @@ impl Gpu {
     pub fn close(&self) {
         let mut st = self.sh.st.lock();
         st.closed = true;
+        self.sh.stall.notify_all();
         let done = st.take_pending();
         self.sh.wake.notify_one();
         drop(st);
@@ -591,6 +673,49 @@ mod tests {
         g.frame(1, &frame(2)).unwrap();
         report(taken);
         assert_eq!(*seen.lock(), vec![2]);
+    }
+
+    #[test]
+    fn frames_are_answered_at_once_while_a_drawable_is_late() {
+        let g = headless();
+        let seen = pane(&g, 1);
+        drawing(&g);
+        g.frame(1, &frame(1)).unwrap();
+        // A wait that has just begun holds frames back as usual...
+        g.sh.st.lock().acquiring = Some(Instant::now());
+        g.frame(1, &frame(2)).unwrap();
+        assert!(seen.lock().is_empty());
+        // ...one past STALL answers them, and later ones, at once.
+        g.sh.st.lock().acquiring = Some(Instant::now() - STALL * 2);
+        let other = pane(&g, 2);
+        g.frame(1, &frame(3)).unwrap();
+        g.frame(2, &frame(9)).unwrap();
+        assert_eq!(*seen.lock(), vec![3]);
+        assert_eq!(*other.lock(), vec![9]);
+        // The grid has the frame: it is drawn when a drawable comes.
+        assert!(g.sh.st.lock().dirty);
+    }
+
+    #[test]
+    fn the_watcher_answers_frames_taken_before_a_long_wait() {
+        let g = headless();
+        let seen = pane(&g, 1);
+        drawing(&g);
+        g.frame(1, &frame(4)).unwrap();
+        let sh = Arc::clone(&g.sh);
+        let watcher = std::thread::spawn(move || sh.watch());
+        {
+            let mut st = g.sh.st.lock();
+            st.acquiring = Some(Instant::now());
+            g.sh.stall.notify_all();
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while seen.lock().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*seen.lock(), vec![4]);
+        g.close();
+        watcher.join().unwrap();
     }
 
     #[test]

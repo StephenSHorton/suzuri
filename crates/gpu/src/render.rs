@@ -759,6 +759,7 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
         .or(caps.formats.first().copied())
         .ok_or("the surface offers no formats")?;
     let fonts = Fonts::new(&font)?;
+    let (fail, watch) = (Arc::clone(&sh), Arc::clone(&sh));
     std::thread::Builder::new()
         .name("rsz-gpu".into())
         .spawn(move || {
@@ -786,8 +787,12 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
                     format!("the render thread panicked: {msg}")
                 }
             };
-            sh.fail(why);
+            fail.fail(why);
         })
+        .map_err(|e| e.to_string())?;
+    std::thread::Builder::new()
+        .name("rsz-gpu-watch".into())
+        .spawn(move || watch.watch())
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -905,6 +910,12 @@ fn run(
             if st.closed || st.failed.is_some() {
                 return Ok(());
             }
+            // From here to the drawable (or its refusal) is the wait the
+            // stall watcher keeps an eye on.
+            st.acquiring = Some(Instant::now());
+            if st.watch_idle {
+                sh.stall.notify_one();
+            }
             (st.size, st.top)
         };
         let size = surface_size(want, max_dim);
@@ -951,14 +962,17 @@ fn run(
                         if reconfigure {
                             configured = (0, 0);
                         }
-                        if release {
-                            let done = {
-                                let mut st = sh.st.lock();
+                        let done = {
+                            let mut st = sh.st.lock();
+                            st.acquiring = None;
+                            if release {
                                 st.since = None;
                                 st.take_pending()
-                            };
-                            crate::report(done);
-                        }
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        crate::report(done);
                         // Frames keep waking the painter; wait out the
                         // whole backoff unless the window closes.
                         let until = Instant::now() + after;
@@ -976,6 +990,7 @@ fn run(
         // and the look. Fonts, glyphs and the GPU are all after it.
         let (done, style, generation, since) = {
             let mut st = sh.st.lock();
+            st.acquiring = None;
             if st.closed || st.failed.is_some() {
                 return Ok(());
             }
