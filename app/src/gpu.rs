@@ -553,8 +553,7 @@ mod native {
                         p.gpu.close();
                     }
                 }
-                tauri::WindowEvent::Resized(_)
-                | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
                     let p = app2.state::<Painters>().windows.lock().get(&label).cloned();
                     if let Some(p) = p {
                         // Window events come on the main thread; hop there
