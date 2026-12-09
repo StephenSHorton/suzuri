@@ -977,16 +977,11 @@ fn run(
                         if reconfigure {
                             configured = (0, 0);
                         }
-                        let done = {
-                            let mut st = sh.st.lock();
-                            st.acquiring = None;
-                            if release {
-                                st.since = None;
-                                st.take_pending()
-                            } else {
-                                Vec::new()
-                            }
-                        };
+                        // While it sleeps out a backoff, frames are
+                        // answered at once (State::back_off), not held
+                        // past their ack timeout.
+                        let backing_off = !after.is_zero();
+                        let done = sh.st.lock().back_off(release, backing_off);
                         crate::report(done);
                         // Frames keep waking the painter; wait out the
                         // whole backoff unless the window closes.
@@ -995,6 +990,7 @@ fn run(
                         while !(st.closed || st.failed.is_some()) && Instant::now() < until {
                             sh.wake.wait_until(&mut st, until);
                         }
+                        st.backed_off();
                         continue;
                     }
                 }

@@ -155,6 +155,10 @@ pub(crate) struct State {
     /// it is. macOS can make that wait last as long as the window stays
     /// covered; past [`STALL`] frames are answered without it.
     pub acquiring: Option<Instant>,
+    /// The render thread is sleeping out a backoff after the display
+    /// refused a drawable: as with a long wait, frames are answered at once
+    /// until it tries again (see [`State::back_off`]).
+    pub backing_off: bool,
     /// The watcher is waiting with no deadline (wake it through
     /// Shared::stall when a wait for a drawable starts).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -168,10 +172,36 @@ pub(crate) struct State {
 pub(crate) const STALL: Duration = Duration::from_millis(100);
 
 impl State {
-    /// The render thread has waited for a drawable for STALL or more.
+    /// The render thread has waited for a drawable for STALL or more, or
+    /// is backing off before it asks again.
     pub(crate) fn stalled(&self, now: Instant) -> bool {
-        self.acquiring
-            .is_some_and(|a| now.saturating_duration_since(a) >= STALL)
+        self.backing_off
+            || self
+                .acquiring
+                .is_some_and(|a| now.saturating_duration_since(a) >= STALL)
+    }
+
+    /// The display refused a drawable: the wait for it is over. With a
+    /// backoff to sleep out (`backing_off`), every waiting frame is answered
+    /// now and later ones at once until [`State::backed_off`] (the sleep can
+    /// outlast a pane's ack timeout); `release` answers them even for an
+    /// at-once retry. Returns the frames to report, outside the lock.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn back_off(&mut self, release: bool, backing_off: bool) -> Vec<Report> {
+        self.acquiring = None;
+        self.backing_off = backing_off;
+        if release || backing_off {
+            self.since = None;
+            self.take_pending()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The backoff is over: frames wait on the next drawable again.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn backed_off(&mut self) {
+        self.backing_off = false;
     }
 
     pub(crate) fn drawing(&self) -> bool {
@@ -363,6 +393,7 @@ impl Gpu {
                 tickets: 0,
                 since: None,
                 acquiring: None,
+                backing_off: false,
                 watch_idle: false,
             }),
             wake: Condvar::new(),
@@ -735,6 +766,30 @@ mod tests {
         assert_eq!(*other.lock(), vec![9]);
         // The grid has the frame: it is drawn when a drawable comes.
         assert!(g.sh.st.lock().dirty);
+    }
+
+    #[test]
+    fn frames_are_answered_at_once_while_the_painter_backs_off() {
+        let g = headless();
+        let seen = pane(&g, 1);
+        drawing(&g);
+        g.frame(1, &frame(1)).unwrap();
+        assert!(seen.lock().is_empty());
+        // A refused drawable with a backoff to sleep out: the waiting frame
+        // is answered now...
+        let done = g.sh.st.lock().back_off(false, true);
+        report(done);
+        assert_eq!(*seen.lock(), vec![1]);
+        // ...and frames that come during the sleep at once.
+        g.frame(1, &frame(2)).unwrap();
+        assert_eq!(*seen.lock(), vec![1, 2]);
+        // The sleep is over: frames wait on the next drawable again.
+        g.sh.st.lock().backed_off();
+        g.frame(1, &frame(3)).unwrap();
+        assert_eq!(*seen.lock(), vec![1, 2]);
+        // An at-once retry that keeps them waits on with them.
+        assert!(g.sh.st.lock().back_off(false, false).is_empty());
+        assert_eq!(*seen.lock(), vec![1, 2]);
     }
 
     #[test]
