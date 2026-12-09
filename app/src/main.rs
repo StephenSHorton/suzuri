@@ -446,6 +446,9 @@ fn pane_sink(
         );
     }
     Arc::new(move |o| {
+        if rsz_gpu::tracing() && matches!(o, Out::Frame(_)) {
+            rsz_gpu::trace(format_args!("{:.1} out pane={id}", rsz_gpu::now_ms()));
+        }
         let _ = match o {
             Out::Frame(b) if gpu.is_some() => {
                 let g = gpu.as_ref().unwrap();
@@ -616,6 +619,13 @@ fn pane_queue_clear(panes: State<'_, Arc<Panes>>, id: u32) -> usize {
 
 #[tauri::command]
 fn pane_write(panes: State<'_, Arc<Panes>>, id: u32, data: String) {
+    if rsz_gpu::tracing() {
+        rsz_gpu::trace(format_args!(
+            "{:.1} write pane={id} len={}",
+            rsz_gpu::now_ms(),
+            data.len()
+        ));
+    }
     if let Some(p) = panes.get(id) {
         p.write(data.into_bytes());
     }

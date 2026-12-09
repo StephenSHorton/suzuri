@@ -528,13 +528,14 @@ fn run(
                     present_mode: wgpu::PresentMode::Fifo,
                     alpha_mode: wgpu::CompositeAlphaMode::Opaque,
                     view_formats: vec![],
-                    desired_maximum_frame_latency: 2,
+                    desired_maximum_frame_latency: 1,
                 },
             );
             configured = size;
         }
         // The drawable first, then the state: whatever arrived while this
         // waited for the display still makes this frame.
+        let t0 = std::time::Instant::now();
         let frame = match surface.get_current_texture() {
             Ok(f) => f,
             Err(_) => {
@@ -542,7 +543,8 @@ fn run(
                 continue;
             }
         };
-        let (done, page, n) = {
+        let t1 = std::time::Instant::now();
+        let (done, page, n, since) = {
             let mut st = sh.st.lock();
             let Some(style) = st.style else { continue };
             if atlas.as_ref().is_none_or(|a| a.generation != st.style_gen) {
@@ -569,8 +571,9 @@ fn run(
                     _p: 0.0,
                 }),
             );
-            (st.take_pending(), style.page, insts.len())
+            (st.take_pending(), style.page, insts.len(), st.since.take())
         };
+        let t2 = std::time::Instant::now();
         if bind.is_none() {
             let a = atlas.as_ref().unwrap();
             bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -635,8 +638,22 @@ fn run(
         }
         queue.submit(Some(enc.finish()));
         frame.present();
+        let t3 = std::time::Instant::now();
+        let frames = done.len();
         for (cb, h) in done {
             cb(&h);
+        }
+        if crate::tracing() {
+            let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
+            crate::trace(format_args!(
+                "{:.1} frame acquire={:.2} build={:.2} present={:.2} report={:.2} insts={n} frames={frames} age={:.2}",
+                crate::now_ms(),
+                ms(t0, t1),
+                ms(t1, t2),
+                ms(t2, t3),
+                ms(t3, std::time::Instant::now()),
+                since.map_or(-1.0, |s| ms(s, t3)),
+            ));
         }
     }
 }

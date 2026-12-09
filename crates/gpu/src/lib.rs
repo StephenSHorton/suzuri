@@ -91,6 +91,8 @@ pub(crate) struct State {
     pub visible: bool,
     pub dirty: bool,
     pub closed: bool,
+    /// When the oldest frame not yet on screen arrived (for the trace).
+    pub since: Option<std::time::Instant>,
 }
 
 impl State {
@@ -105,6 +107,35 @@ impl State {
             .filter_map(|p| p.pending.take().map(|h| (Arc::clone(&p.painted), h)))
             .collect()
     }
+}
+
+/// RSZ_GPU_TRACE=<file>: one line per painted frame and per slow lock,
+/// for finding where a slow key press went. Off when unset.
+#[doc(hidden)]
+pub fn trace(line: std::fmt::Arguments) {
+    use std::io::Write;
+    static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let out = OUT.get_or_init(|| {
+        let p = std::env::var_os("RSZ_GPU_TRACE")?;
+        std::fs::File::create(p).ok().map(Mutex::new)
+    });
+    if let Some(f) = out {
+        let _ = writeln!(f.lock(), "{line}");
+    }
+}
+
+#[doc(hidden)]
+pub fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RSZ_GPU_TRACE").is_some())
+}
+
+/// Wall-clock milliseconds, to line the trace up with outside probes.
+#[doc(hidden)]
+pub fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
 }
 
 pub(crate) struct Shared {
@@ -140,6 +171,7 @@ impl Gpu {
                 visible: true,
                 dirty: false,
                 closed: false,
+                since: None,
             }),
             wake: Condvar::new(),
         })
@@ -198,14 +230,31 @@ impl Gpu {
     /// frame that does not decode is refused and not reported: the caller
     /// should log it and ask the pane for a full redraw.
     pub fn frame(&self, id: u32, bytes: &[u8]) -> Result<(), FrameError> {
+        let t = std::time::Instant::now();
         let mut st = self.sh.st.lock();
+        let waited = t.elapsed().as_secs_f64() * 1000.0;
+        if waited > 2.0 {
+            trace(format_args!(
+                "{:.1} lockwait pane={id} {waited:.1}",
+                now_ms()
+            ));
+        }
         let drawing = st.drawing();
         let Some(p) = st.panes.get_mut(&id) else {
             return Ok(());
         };
         let h = p.grid.apply(bytes)?;
+        if tracing() {
+            trace(format_args!(
+                "{:.1} in pane={id} seq={} bytes={}",
+                now_ms(),
+                h.seq,
+                bytes.len()
+            ));
+        }
         if drawing {
             p.pending = Some(h);
+            st.since.get_or_insert(t);
             st.dirty = true;
             self.sh.wake.notify_one();
             return Ok(());
