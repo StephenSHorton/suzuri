@@ -770,11 +770,24 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
                 fn pthread_set_qos_class_self_np(qos: u32, rel: i32) -> i32;
             }
             unsafe { pthread_set_qos_class_self_np(0x21, 0) };
+            // Frames taken from the state and not yet reported.
+            let mut inflight = Vec::new();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(&sh, surface, device, queue, format, fonts, &errors)
+                run(
+                    &sh,
+                    surface,
+                    device,
+                    queue,
+                    format,
+                    fonts,
+                    &errors,
+                    &mut inflight,
+                )
             }));
             // However the thread ends short of a close, no pane may be left
-            // waiting on an ack, and the app must hear of it.
+            // waiting on an ack (those taken for the frame it was drawing
+            // included), and the app must hear of it.
+            crate::report(inflight);
             let why = match r {
                 Ok(Ok(())) => return,
                 Ok(Err(why)) => why,
@@ -797,6 +810,7 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     sh: &Shared,
     surface: wgpu::Surface<'static>,
@@ -805,6 +819,7 @@ fn run(
     format: wgpu::TextureFormat,
     mut fonts: Fonts,
     errors: &Errors,
+    inflight: &mut Vec<crate::Report>,
 ) -> Result<(), String> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("rsz-gpu"),
@@ -988,7 +1003,7 @@ fn run(
         let t1 = Instant::now();
         // Under the lock only copy: the changed grids, the frames to report
         // and the look. Fonts, glyphs and the GPU are all after it.
-        let (done, style, generation, since) = {
+        let (style, generation, since) = {
             let mut st = sh.st.lock();
             st.acquiring = None;
             if st.closed || st.failed.is_some() {
@@ -996,9 +1011,11 @@ fn run(
             }
             let Some(style) = st.style else { continue };
             snaps.take(&st);
-            // A resize since the size above draws again at the new one.
-            st.dirty = st.size != want;
-            (st.take_pending(), style, st.style_gen, st.since.take())
+            // A resize or move since the size and top above draws again
+            // with the new ones.
+            st.dirty = (st.size, st.top) != (want, top);
+            *inflight = st.take_pending();
+            (style, st.style_gen, st.since.take())
         };
         let t2 = Instant::now();
         if atlas.as_ref().is_none_or(|a| a.generation != generation) {
@@ -1101,8 +1118,8 @@ fn run(
             configured = (0, 0);
         }
         let t3 = Instant::now();
-        let frames = done.len();
-        crate::report(done);
+        let frames = inflight.len();
+        crate::report(std::mem::take(inflight));
         if crate::tracing() {
             let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
             crate::trace(format_args!(
