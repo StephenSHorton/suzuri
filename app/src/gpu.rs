@@ -4,44 +4,298 @@
 //! paint worker: it measures cells, places the cursor and handles every
 //! key, pointer and IME event, while frames go to the painter here and
 //! never to the page. Once a frame is on screen the painter acks it to the
-//! pane and sends the page a `painted` message with its header (main.rs
-//! pane_sink).
+//! pane and sends the page a `painted` message with its header.
 //!
 //! The page reports its look (gpu_style), where each pane is (gpu_layout)
 //! and whether it can be seen (gpu_visible).
+//!
+//! The painter is built only with the `gpu-paint` cargo feature
+//! (`cargo build -p suzuri --features gpu-paint`), so a default build links
+//! no wgpu. Without it RSZ_PAINT=gpu is logged once and the page paints as
+//! usual; the commands below stay registered and do nothing.
+//!
+//! If the painter fails after it started ([`painter_failed`]) the window
+//! goes back to page painting: the view comes out, the webview paints its
+//! background again, and the page remounts its views and asks every pane
+//! for a full frame (`gpu-failed` event, then gpu_released).
 
 use parking_lot::Mutex;
-use rsz_gpu::{Gpu, Place, Style};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tauri::{Manager, State, Webview};
-
-/// Each window's painter, by its webview's label.
-#[derive(Default)]
-pub(crate) struct Painters(Mutex<HashMap<String, Gpu>>);
-
-impl Painters {
-    pub(crate) fn get(&self, label: &str) -> Option<Gpu> {
-        self.0.lock().get(label).cloned()
-    }
-}
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{State, Webview};
 
 /// RSZ_PAINT=gpu, on a system that has the painter.
 pub(crate) fn wanted() -> bool {
     cfg!(target_os = "macos") && std::env::var("RSZ_PAINT").is_ok_and(|v| v == "gpu")
 }
 
-/// The bundled face, by its built path in the page's assets (Vite names
-/// the file with a hash, so the page says which).
-fn font(app: &tauri::AppHandle, path: &str) -> Result<Vec<u8>, String> {
-    if !path.ends_with(".ttf") {
-        return Err(format!("{path} is not a font file"));
-    }
-    app.asset_resolver()
-        .get(path.to_string())
-        .map(|a| a.bytes)
-        .ok_or_else(|| format!("the font {path} is not in the app's assets"))
+/// Hands a pane's ack to the pane (main.rs Panes::ack_or_hold: an ack that
+/// comes before the pane is in the map is held, not lost).
+pub(crate) type Ack = Arc<dyn Fn(u32) + Send + Sync>;
+
+// ---- painted messages, paced by the page --------------------------------
+
+/// How long a `painted` message may go unconfirmed before the next one is
+/// sent anyway (a page that missed one must not freeze its cursor).
+#[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
+const PAINTED_STALE: Duration = Duration::from_secs(1);
+
+/// One pane's `painted` messages to the page: one in flight at a time, the
+/// latest held behind it. The painter acks the pane itself, so frames never
+/// wait on the page; only the page's own cursor and scroll state does, and
+/// it needs just the newest header. Without this, a busy page would find a
+/// queue of stale headers in its Channel.
+#[derive(Debug)]
+pub(crate) struct Pacer<H> {
+    /// When the message in flight went out; None when none is.
+    sent: Option<Instant>,
+    held: Option<H>,
 }
+
+impl<H> Default for Pacer<H> {
+    fn default() -> Self {
+        Pacer {
+            sent: None,
+            held: None,
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
+impl<H> Pacer<H> {
+    /// A new header: Some to send now, None when it waits (replacing any
+    /// header that waited before it).
+    pub(crate) fn offer(&mut self, h: H, now: Instant) -> Option<H> {
+        match self.sent {
+            Some(t) if now.saturating_duration_since(t) < PAINTED_STALE => {
+                self.held = Some(h);
+                None
+            }
+            _ => {
+                self.sent = Some(now);
+                self.held = None;
+                Some(h)
+            }
+        }
+    }
+
+    /// The page took the message in flight: Some header to send next.
+    pub(crate) fn seen(&mut self, now: Instant) -> Option<H> {
+        let next = self.held.take();
+        self.sent = next.as_ref().map(|_| now);
+        next
+    }
+}
+
+/// The `painted` message: the pane's id (the page confirms by it, even
+/// before pane_open has answered) and the page's decodeHeader fields. The
+/// pane is acked already.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq)]
+#[serde(tag = "t", rename = "painted")]
+pub(crate) struct PaintedMsg {
+    pub id: u32,
+    pub seq: u32,
+    pub cols: u16,
+    pub rows: u16,
+    pub cx: u16,
+    pub cy: u16,
+    pub shape: u8,
+    pub modes: u32,
+    pub offset: u32,
+    pub history: u32,
+}
+
+/// One pane's Channel and pacer.
+struct Slot {
+    ch: Channel<InvokeResponseBody>,
+    pacer: Mutex<Pacer<PaintedMsg>>,
+}
+
+impl Slot {
+    fn send(&self, m: &PaintedMsg) {
+        let body = serde_json::to_string(m).unwrap_or_default();
+        let _ = self.ch.send(InvokeResponseBody::Json(body));
+    }
+
+    #[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
+    fn offer(&self, m: PaintedMsg) {
+        let out = self.pacer.lock().offer(m, Instant::now());
+        if let Some(m) = out {
+            self.send(&m);
+        }
+    }
+
+    fn seen(&self) {
+        let out = self.pacer.lock().seen(Instant::now());
+        if let Some(m) = out {
+            self.send(&m);
+        }
+    }
+}
+
+// ---- state ---------------------------------------------------------------
+
+/// Each window's painter, by its webview's label, and each painted pane's
+/// slot, by pane id.
+#[derive(Default)]
+pub(crate) struct Painters {
+    #[cfg(feature = "gpu-paint")]
+    windows: Mutex<HashMap<String, native::Painter>>,
+    /// Painters that failed, until their page has gone back to painting
+    /// (gpu_released).
+    #[cfg(feature = "gpu-paint")]
+    failed: Mutex<HashMap<String, native::Painter>>,
+    slots: Mutex<HashMap<u32, Arc<Slot>>>,
+}
+
+impl Painters {
+    /// A pane opening in window `label`: its painter hook, when the window
+    /// has a painter. Call before the pane's shell starts (its first frame
+    /// may come before the shell is in the map; `ack` holds it).
+    #[cfg_attr(not(feature = "gpu-paint"), allow(unused_variables))]
+    pub(crate) fn pane(
+        &self,
+        label: &str,
+        id: u32,
+        ch: &Channel<InvokeResponseBody>,
+        ack: Ack,
+    ) -> Option<PanePaint> {
+        #[cfg(feature = "gpu-paint")]
+        {
+            let painter = self.windows.lock().get(label).cloned()?;
+            let slot = Arc::new(Slot {
+                ch: ch.clone(),
+                pacer: Mutex::new(Pacer::default()),
+            });
+            self.slots.lock().insert(id, Arc::clone(&slot));
+            painter.gpu.add_pane(
+                id,
+                Arc::new(move |h: &rsz_gpu::Header| {
+                    ack(h.seq);
+                    slot.offer(PaintedMsg {
+                        id,
+                        seq: h.seq,
+                        cols: h.cols,
+                        rows: h.rows,
+                        cx: h.cx,
+                        cy: h.cy,
+                        shape: h.shape,
+                        modes: h.modes,
+                        offset: h.offset,
+                        history: h.history,
+                    });
+                }),
+            );
+            Some(PanePaint { painter, id })
+        }
+        #[cfg(not(feature = "gpu-paint"))]
+        None
+    }
+
+    /// Pane `id` is gone (exited, or a borrowed pane closed): out of every
+    /// painter.
+    pub(crate) fn forget_pane(&self, id: u32) {
+        self.slots.lock().remove(&id);
+        #[cfg(feature = "gpu-paint")]
+        {
+            let all: Vec<native::Painter> = self
+                .windows
+                .lock()
+                .values()
+                .chain(self.failed.lock().values())
+                .cloned()
+                .collect();
+            for p in all {
+                p.gpu.remove_pane(id);
+            }
+        }
+    }
+}
+
+/// What a pane's sink holds when its window has a painter. Uninhabited
+/// without the `gpu-paint` feature, so `Option<PanePaint>` is always None.
+#[cfg(feature = "gpu-paint")]
+pub(crate) struct PanePaint {
+    painter: native::Painter,
+    id: u32,
+}
+#[cfg(not(feature = "gpu-paint"))]
+pub(crate) enum PanePaint {}
+
+/// What became of a frame handed to [`PanePaint::frame`].
+#[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
+pub(crate) enum Routed {
+    /// The painter took it.
+    Painter,
+    /// The painter refused it (it did not decode): ask for a full redraw.
+    Refused(String),
+    /// The painter is gone (it failed): the frame is the page's.
+    Page,
+}
+
+impl PanePaint {
+    pub(crate) fn frame(&self, bytes: &[u8]) -> Routed {
+        #[cfg(feature = "gpu-paint")]
+        {
+            if !self.painter.routed() {
+                return Routed::Page;
+            }
+            match self.painter.gpu.frame(self.id, bytes) {
+                Ok(()) => Routed::Painter,
+                Err(e) => Routed::Refused(e.to_string()),
+            }
+        }
+        #[cfg(not(feature = "gpu-paint"))]
+        {
+            let _ = bytes;
+            match *self {}
+        }
+    }
+
+    /// The pane's shell did not start, or it exited.
+    pub(crate) fn remove(&self, painters: &Painters) {
+        #[cfg(feature = "gpu-paint")]
+        {
+            painters.slots.lock().remove(&self.id);
+            self.painter.gpu.remove_pane(self.id);
+        }
+        #[cfg(not(feature = "gpu-paint"))]
+        {
+            let _ = painters;
+            match *self {}
+        }
+    }
+}
+
+// ---- RSZ_GPU_TRACE --------------------------------------------------------
+
+/// RSZ_GPU_TRACE: a frame left pane `id`'s core.
+pub(crate) fn trace_out(id: u32) {
+    #[cfg(feature = "gpu-paint")]
+    if rsz_gpu::tracing() {
+        rsz_gpu::trace(format_args!("{:.1} out pane={id}", rsz_gpu::now_ms()));
+    }
+    #[cfg(not(feature = "gpu-paint"))]
+    let _ = id;
+}
+
+/// RSZ_GPU_TRACE: the page wrote `len` bytes to pane `id`.
+pub(crate) fn trace_write(id: u32, len: usize) {
+    #[cfg(feature = "gpu-paint")]
+    if rsz_gpu::tracing() {
+        rsz_gpu::trace(format_args!(
+            "{:.1} write pane={id} len={len}",
+            rsz_gpu::now_ms()
+        ));
+    }
+    #[cfg(not(feature = "gpu-paint"))]
+    let _ = (id, len);
+}
+
+// ---- commands -------------------------------------------------------------
 
 /// Put a painter under this window's page. The page awaits it before it
 /// opens a pane; on an error it paints on its canvases as usual.
@@ -55,45 +309,25 @@ pub(crate) async fn gpu_start(
     if !wanted() {
         return Err("RSZ_PAINT is not gpu, or this system has no native painter".into());
     }
-    let label = webview.label().to_string();
-    if painters.get(&label).is_some() {
-        return Ok(());
+    #[cfg(feature = "gpu-paint")]
+    {
+        native::start(app, webview, painters.inner(), font).await
     }
-    let font = self::font(&app, &font)?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    webview
-        .with_webview(move |pw| {
-            // On the main thread, with the WKWebView.
-            #[cfg(target_os = "macos")]
-            let r = unsafe { Gpu::attach(pw.inner(), font) };
-            #[cfg(not(target_os = "macos"))]
-            let r: Result<Gpu, String> = {
-                let _ = (pw, font);
-                Err("no native painter on this system".into())
-            };
-            let _ = tx.send(r);
-        })
-        .map_err(|e| e.to_string())?;
-    let gpu = tauri::async_runtime::spawn_blocking(move || rx.recv())
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())??;
-    painters.0.lock().insert(label.clone(), gpu);
-    // The window going away takes its painter with it.
-    let app2 = app.clone();
-    if let Some(w) = app.get_webview_window(&label) {
-        w.on_window_event(move |ev| {
-            if let tauri::WindowEvent::Destroyed = ev
-                && let Some(g) = app2.state::<Painters>().0.lock().remove(&label)
-            {
-                g.close();
-            }
+    #[cfg(not(feature = "gpu-paint"))]
+    {
+        let _ = (app, webview, painters, font);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            log::warn!(
+                "RSZ_PAINT=gpu: this build has no native painter (build with --features gpu-paint); the page paints"
+            )
         });
+        Err("this build has no native painter (the gpu-paint feature is off)".into())
     }
-    Ok(())
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
 pub(crate) struct StyleIn {
     void: [u8; 4],
     page: [u8; 4],
@@ -107,9 +341,10 @@ pub(crate) struct StyleIn {
 
 #[tauri::command]
 pub(crate) fn gpu_style(webview: Webview, painters: State<'_, Painters>, style: StyleIn) {
-    if let Some(g) = painters.get(webview.label()) {
+    #[cfg(feature = "gpu-paint")]
+    if let Some(p) = painters.windows.lock().get(webview.label()).cloned() {
         let s = style;
-        g.style(Style {
+        p.gpu.style(rsz_gpu::Style {
             void: s.void,
             page: s.page,
             selection: s.selection,
@@ -120,9 +355,12 @@ pub(crate) fn gpu_style(webview: Webview, painters: State<'_, Painters>, style: 
             dpr: s.dpr,
         });
     }
+    #[cfg(not(feature = "gpu-paint"))]
+    let _ = (webview, painters, style);
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(not(feature = "gpu-paint"), allow(dead_code))]
 pub(crate) struct PlaceIn {
     id: u32,
     fill: [f32; 4],
@@ -138,22 +376,276 @@ pub(crate) fn gpu_layout(
     panes: Vec<PlaceIn>,
     inner_height: f32,
 ) {
-    if let Some(g) = painters.get(webview.label()) {
-        let places: Vec<Place> = panes
+    #[cfg(feature = "gpu-paint")]
+    if let Some(p) = painters.windows.lock().get(webview.label()).cloned() {
+        let places: Vec<rsz_gpu::Place> = panes
             .iter()
-            .map(|p| Place {
+            .map(|p| rsz_gpu::Place {
                 id: p.id,
                 fill: p.fill,
                 cells: p.cells,
             })
             .collect();
-        g.layout(&places, inner_height);
+        p.gpu.layout(&places, inner_height);
     }
+    #[cfg(not(feature = "gpu-paint"))]
+    let _ = (webview, painters, panes, inner_height);
 }
 
 #[tauri::command]
 pub(crate) fn gpu_visible(webview: Webview, painters: State<'_, Painters>, on: bool) {
-    if let Some(g) = painters.get(webview.label()) {
-        g.set_visible(on);
+    #[cfg(feature = "gpu-paint")]
+    if let Some(p) = painters.windows.lock().get(webview.label()).cloned() {
+        p.gpu.set_visible(on);
+    }
+    #[cfg(not(feature = "gpu-paint"))]
+    let _ = (webview, painters, on);
+}
+
+/// The page took pane `id`'s last `painted` message: send the one held
+/// behind it, if any (Pacer).
+#[tauri::command]
+pub(crate) fn gpu_painted_seen(painters: State<'_, Painters>, id: u32) {
+    let slot = painters.slots.lock().get(&id).cloned();
+    if let Some(s) = slot {
+        s.seen();
+    }
+}
+
+/// After a `gpu-failed` event: the page paints its panes again, so their
+/// frames go to it from now on. The page asks each pane for a full frame
+/// once this answers.
+#[tauri::command]
+pub(crate) fn gpu_released(webview: Webview, painters: State<'_, Painters>) {
+    #[cfg(feature = "gpu-paint")]
+    if let Some(p) = painters.failed.lock().remove(webview.label()) {
+        p.release();
+    }
+    #[cfg(not(feature = "gpu-paint"))]
+    let _ = (webview, painters);
+}
+
+// ---- the painter (gpu-paint) ----------------------------------------------
+
+/// The painter in window `label` failed after it started (its render thread
+/// gave up, the device was lost): the window goes back to page painting.
+/// Any thread. The webview paints its background again and the painter's
+/// view comes out of the window (Gpu::close, on the main thread; frames not
+/// yet reported are reported then, so no pane waits on an ack). Until the
+/// page answers with gpu_released, frames still go to the closed painter,
+/// which reports each at once (acked, `painted` to the page), so the page's
+/// views, still in external mode, never get a frame they can't take. The
+/// page then removes html.gpu, remounts its views to paint themselves and
+/// asks every pane for a full frame.
+#[cfg(feature = "gpu-paint")]
+pub(crate) fn painter_failed(app: &tauri::AppHandle, label: &str, reason: &str) {
+    use tauri::{Emitter, Manager};
+    let painters = app.state::<Painters>();
+    let Some(p) = painters.windows.lock().remove(label) else {
+        return; // gone already (closed, or failed before)
+    };
+    log::warn!("gpu painter in {label} failed, the page paints again: {reason}");
+    painters.failed.lock().insert(label.to_string(), p.clone());
+    let gpu = p.gpu.clone();
+    if app.run_on_main_thread(move || gpu.close()).is_err() {
+        log::warn!("gpu painter in {label}: could not reach the main thread to close it");
+    }
+    // The label too: a page listening to every target checks it is its own.
+    let _ = app.emit_to(
+        tauri::EventTarget::webview(label),
+        "gpu-failed",
+        serde_json::json!({ "label": label, "reason": reason }),
+    );
+}
+
+#[cfg(feature = "gpu-paint")]
+mod native {
+    use super::Painters;
+    use rsz_gpu::Gpu;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauri::{Manager, Webview};
+
+    /// One window's painter, and whether its panes' frames still go to it
+    /// (false once the page has taken painting back after a failure).
+    #[derive(Clone)]
+    pub(super) struct Painter {
+        pub(super) gpu: Gpu,
+        routed: Arc<AtomicBool>,
+    }
+
+    impl Painter {
+        pub(super) fn routed(&self) -> bool {
+            self.routed.load(Ordering::Acquire)
+        }
+
+        pub(super) fn release(&self) {
+            self.routed.store(false, Ordering::Release);
+        }
+    }
+
+    /// The bundled face, by its built path in the page's assets (Vite names
+    /// the file with a hash, so the page says which).
+    fn font(app: &tauri::AppHandle, path: &str) -> Result<Vec<u8>, String> {
+        if !path.ends_with(".ttf") {
+            return Err(format!("{path} is not a font file"));
+        }
+        app.asset_resolver()
+            .get(path.to_string())
+            .map(|a| a.bytes)
+            .ok_or_else(|| format!("the font {path} is not in the app's assets"))
+    }
+
+    pub(super) async fn start(
+        app: tauri::AppHandle,
+        webview: Webview,
+        painters: &Painters,
+        font: String,
+    ) -> Result<(), String> {
+        let label = webview.label().to_string();
+        if painters.windows.lock().contains_key(&label) {
+            return Ok(());
+        }
+        let font = self::font(&app, &font)?;
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Gpu, String>>();
+        webview
+            .with_webview(move |pw| {
+                // On the main thread, with the WKWebView. Gpu::attach is
+                // all or nothing: on an error the window is as it was.
+                #[cfg(target_os = "macos")]
+                let r = unsafe { Gpu::attach(pw.inner(), font) };
+                #[cfg(not(target_os = "macos"))]
+                let r: Result<Gpu, String> = {
+                    let _ = (pw, font);
+                    Err("no native painter on this system".into())
+                };
+                // Nobody waits any more (the page went away): undo it.
+                if let Err(std::sync::mpsc::SendError(Ok(g))) = tx.send(r) {
+                    g.close();
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let gpu = tauri::async_runtime::spawn_blocking(move || rx.recv())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())??;
+        let painter = Painter {
+            gpu: gpu.clone(),
+            routed: Arc::new(AtomicBool::new(true)),
+        };
+        painters.windows.lock().insert(label.clone(), painter);
+        // The painter stopping for good (a GPU error or lost device, a
+        // display that keeps refusing drawables, a panic on its thread)
+        // hands painting back to the page. Runs once, on the thread that
+        // hit the failure, after every waiting frame has been reported;
+        // at once, here, if the painter already failed.
+        let app2 = app.clone();
+        let label2 = label.clone();
+        gpu.on_failed(Box::new(move |reason| {
+            super::painter_failed(&app2, &label2, &reason)
+        }));
+        // The window: going away takes its painter with it; a resize or a
+        // move to a screen with another backing scale gives the painter
+        // its new surface size at once (the page's layout key covers the
+        // scale too, but only once it runs).
+        let app2 = app.clone();
+        if let Some(w) = app.get_webview_window(&label) {
+            w.on_window_event(move |ev| match ev {
+                tauri::WindowEvent::Destroyed => {
+                    let ps = app2.state::<Painters>();
+                    let gone = ps.windows.lock().remove(&label);
+                    let failed = ps.failed.lock().remove(&label);
+                    if let Some(p) = gone.or(failed) {
+                        p.gpu.close();
+                    }
+                }
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                    let p = app2.state::<Painters>().windows.lock().get(&label).cloned();
+                    if let Some(p) = p {
+                        // Window events come on the main thread; hop there
+                        // anyway, as the geometry is read only there.
+                        let _ = app2.run_on_main_thread(move || p.gpu.refresh_geometry());
+                    }
+                }
+                _ => {}
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacer_sends_the_first_at_once() {
+        let mut p = Pacer::default();
+        let t = Instant::now();
+        assert_eq!(p.offer(1, t), Some(1));
+    }
+
+    #[test]
+    fn pacer_holds_only_the_latest_while_one_is_out() {
+        let mut p = Pacer::default();
+        let t = Instant::now();
+        assert_eq!(p.offer(1, t), Some(1));
+        assert_eq!(p.offer(2, t), None);
+        assert_eq!(p.offer(3, t), None);
+        // The page took 1: the latest (3) goes, 2 never does.
+        assert_eq!(p.seen(t), Some(3));
+        // 3 is out now: nothing to send when it is seen.
+        assert_eq!(p.seen(t), None);
+        // Nothing out: the next goes at once.
+        assert_eq!(p.offer(4, t), Some(4));
+    }
+
+    #[test]
+    fn pacer_resends_after_an_unconfirmed_second() {
+        let mut p = Pacer::default();
+        let t = Instant::now();
+        assert_eq!(p.offer(1, t), Some(1));
+        assert_eq!(p.offer(2, t + Duration::from_millis(500)), None);
+        // The page never confirmed 1: after PAINTED_STALE the next goes.
+        assert_eq!(p.offer(3, t + PAINTED_STALE), Some(3));
+        // And replaced what was held.
+        assert_eq!(p.seen(t + PAINTED_STALE), None);
+    }
+
+    #[test]
+    fn pacer_seen_with_nothing_out_is_harmless() {
+        let mut p: Pacer<u32> = Pacer::default();
+        let t = Instant::now();
+        assert_eq!(p.seen(t), None);
+        assert_eq!(p.offer(7, t), Some(7));
+    }
+
+    #[test]
+    fn painted_message_has_the_page_fields() {
+        let m = PaintedMsg {
+            id: 3,
+            seq: 9,
+            cols: 80,
+            rows: 24,
+            cx: 1,
+            cy: 2,
+            shape: 3,
+            modes: 4,
+            offset: 5,
+            history: 6,
+        };
+        let v: serde_json::Value = serde_json::to_value(m).unwrap();
+        assert_eq!(v["t"], "painted");
+        assert_eq!(v["id"], 3);
+        assert_eq!(v["seq"], 9);
+        assert_eq!(v["history"], 6);
+    }
+
+    #[test]
+    fn no_painter_without_rsz_paint() {
+        // SAFETY of the test: only reads the environment.
+        if std::env::var("RSZ_PAINT").is_err() {
+            assert!(!wanted());
+        }
     }
 }

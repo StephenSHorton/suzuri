@@ -683,6 +683,32 @@ test("paint external: no canvas context, feed refused, painted() follows the hea
   v.unmount()
 })
 
+test("paintHere: an external view paints its own frames from then on", () => {
+  const p = page()
+  const host = recordingHost()
+  let made = 0
+  const v = mount(p.el, host, { paint: "external" })
+  v.painted({ seq: 1, cols: 10, rows: 3, cx: 0, cy: 0, shape: 1, modes: 0, offset: 0, history: 0 })
+  assert.deepEqual(host.of("ack"), [[1]])
+  v.paintHere((canvas) => {
+    made++
+    assert.equal(canvas, canvasOf(p.el))
+    return {
+      cellMetrics: () => ({ cw: 8, ch: 15, base: 12, runs: false }),
+      setStyle() {}, resetMetrics() {}, fontSpec: () => "15px x",
+      apply: () => ({ seq: 7, cols: 4, rows: 2, cx: 1, cy: 1, shape: 1, modes: 0, offset: 0, history: 0 }),
+    }
+  })
+  assert.equal(made, 1)
+  v.paintHere(() => { made++ })
+  assert.equal(made, 1, "once only")
+  assert.throws(() => v.painted({ seq: 2, cols: 10, rows: 3, cx: 0, cy: 0, shape: 1, modes: 0, offset: 0, history: 0 }))
+  v.feed(load("full.bin"))
+  p.tick()
+  assert.deepEqual(host.of("ack"), [[1], [7]])
+  v.unmount()
+})
+
 test("screen: the host's Screen measures and paints the view", () => {
   const p = page()
   let made = null

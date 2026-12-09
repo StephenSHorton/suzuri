@@ -178,6 +178,10 @@ export interface TermView {
   /** paint: "external" only: the host painted a frame with this header; the view
    *  follows it (cursor, badge, canvas CSS size), acks it, then calls onPaint. */
   painted(header: FrameHeader): void
+  /** paint: "external" only: the host stops painting; the view paints its own
+   *  frames from now on, on makeScreen(canvas) (default: its own Screen). The
+   *  canvas must not have been transferred. Then feed it a full frame. */
+  paintHere(makeScreen?: (canvas: HTMLCanvasElement) => ScreenLike): void
 }
 
 export interface MountOptions {

@@ -60,9 +60,41 @@ pub(crate) struct Panes {
     /// Panes on a shell another program keeps (Hearth's open_kept): closing
     /// one lets go of the shell, it never ends it.
     borrowed: Mutex<std::collections::HashSet<u32>>,
+    /// RSZ_PAINT=gpu: the latest ack the painter gave a pane before the
+    /// pane was in `map` (its first frame can be painted while its shell is
+    /// still starting); `insert` hands it over. Locked only under `map`.
+    early_acks: Mutex<HashMap<u32, u32>>,
 }
 
 impl Panes {
+    /// Pane `id`'s shell is up: into the map, with any ack that came first.
+    fn insert(&self, id: u32, shell: Shell) {
+        let shell = Arc::new(shell);
+        if let Some(seq) = insert_taking_held(&self.map, &self.early_acks, id, Arc::clone(&shell)) {
+            shell.ack(seq);
+        }
+    }
+
+    /// Ack pane `id`'s frames up to `seq`, or hold the ack until the pane
+    /// is in the map (insert).
+    fn ack_or_hold(&self, id: u32, seq: u32) {
+        if let Some(p) = get_or_hold(&self.map, &self.early_acks, id, seq) {
+            p.ack(seq);
+        }
+    }
+
+    /// Pane `id` is gone: everything kept for it.
+    fn forget(&self, id: u32) {
+        {
+            let mut map = self.map.lock();
+            map.remove(&id);
+            self.early_acks.lock().remove(&id);
+        }
+        self.titles.lock().remove(&id);
+        self.sizes.lock().remove(&id);
+        self.launch.lock().remove(&id);
+    }
+
     /// A pane id no kept shell has (another window's may be in the folder).
     fn new_id(&self) -> u32 {
         loop {
@@ -82,6 +114,37 @@ impl Panes {
     /// profile's shell, RSZ_CMD): the restore save keeps it (restore.rs).
     pub(crate) fn launch_of(&self, id: u32) -> Option<Vec<String>> {
         self.launch.lock().get(&id).cloned()
+    }
+}
+
+/// Put `v` in `map` and take the ack held for `id`, under `map`'s lock.
+fn insert_taking_held<V>(
+    map: &Mutex<HashMap<u32, V>>,
+    held: &Mutex<HashMap<u32, u32>>,
+    id: u32,
+    v: V,
+) -> Option<u32> {
+    let mut m = map.lock();
+    m.insert(id, v);
+    held.lock().remove(&id)
+}
+
+/// `id`'s entry, to ack outside the lock; else hold `seq` (the latest wins)
+/// for insert_taking_held. One `map` lock spans the look and the hold, so
+/// an ack is never lost between them.
+fn get_or_hold<V: Clone>(
+    map: &Mutex<HashMap<u32, V>>,
+    held: &Mutex<HashMap<u32, u32>>,
+    id: u32,
+    seq: u32,
+) -> Option<V> {
+    let m = map.lock();
+    match m.get(&id) {
+        Some(v) => Some(v.clone()),
+        None => {
+            held.lock().insert(id, seq);
+            None
+        }
     }
 }
 
@@ -132,20 +195,6 @@ enum Msg<'a> {
     /// The program posted a notification (ui/activity.js: it may want you).
     #[serde(rename = "notice")]
     Notified,
-    /// RSZ_PAINT=gpu: the painter put this frame on screen (gpu.rs). The
-    /// page's decodeHeader fields; the pane is acked already.
-    #[serde(rename = "painted")]
-    Painted {
-        seq: u32,
-        cols: u16,
-        rows: u16,
-        cx: u16,
-        cy: u16,
-        shape: u8,
-        modes: u32,
-        offset: u32,
-        history: u32,
-    },
 }
 
 fn json(m: &Msg) -> InvokeResponseBody {
@@ -184,14 +233,23 @@ fn pane_open(
         .filter(|s| !s.is_empty())
         .map(|s| config::split_args(&s));
     let command = launch_command(command, env_cmd, profile.is_some(), inherited, prof_cmd);
+    let paint = gpu_hook(&panes, &painters, &webview, id, &on_frame);
     let sink = pane_sink(
         Arc::clone(&panes),
         id,
         on_frame,
         app,
         notes.inner().clone(),
-        painters.get(webview.label()),
+        paint.clone(),
     );
+    // The shell did not start: the painter lets go of the pane.
+    let fail = |e: String| {
+        if let Some(p) = &paint {
+            p.remove(&painters);
+        }
+        panes.early_acks.lock().remove(&id);
+        e
+    };
     // A pane split from another starts in that pane's cwd (Go suzuri's cwd.go).
     let restored_cwd = cwd.filter(|d| std::path::Path::new(d).is_dir());
     let cwd = restored_cwd.or_else(|| {
@@ -242,13 +300,13 @@ fn pane_open(
                 // The keeper failed: this pane's shell lives in the app.
                 Err(e) => {
                     log::warn!("keeper: shell {id} in the app instead: {e}");
-                    Shell::Local(Pane::spawn(cfg, sink).map_err(|e| e.to_string())?)
+                    Shell::Local(Pane::spawn(cfg, sink).map_err(|e| fail(e.to_string()))?)
                 }
             }
         }
-        None => Shell::Local(Pane::spawn(cfg, sink).map_err(|e| e.to_string())?),
+        None => Shell::Local(Pane::spawn(cfg, sink).map_err(|e| fail(e.to_string()))?),
     };
-    panes.map.lock().insert(id, Arc::new(shell));
+    panes.insert(id, shell);
     if let Some(c) = launched {
         panes.launch.lock().insert(id, c);
     }
@@ -295,15 +353,24 @@ fn pane_attach(
         return Err(format!("pane {id} is open already"));
     }
     panes.next.fetch_max(id, Ordering::Relaxed);
+    let paint = gpu_hook(&panes, &painters, &webview, id, &on_frame);
     let sink = pane_sink(
         Arc::clone(&panes),
         id,
         on_frame,
         app,
         notes.inner().clone(),
-        painters.get(webview.label()),
+        paint.clone(),
     );
-    let k = keeper::Kept::attach(&dir, id, sink).map_err(|e| e.to_string())?;
+    // The shell did not start: the painter lets go of the pane.
+    let fail = |e: String| {
+        if let Some(p) = &paint {
+            p.remove(&painters);
+        }
+        panes.early_acks.lock().remove(&id);
+        e
+    };
+    let k = keeper::Kept::attach(&dir, id, sink).map_err(|e| fail(e.to_string()))?;
     let size = (
         k.hello["cols"].as_u64().unwrap_or(80) as u16,
         k.hello["rows"].as_u64().unwrap_or(24) as u16,
@@ -320,7 +387,7 @@ fn pane_attach(
     shell.palette_changed(&rsz_term::palette::active().pal);
     shell.set_default_cursor(config::cursor_code(&config::load()));
     panes.sizes.lock().insert(id, size);
-    panes.map.lock().insert(id, Arc::new(shell));
+    panes.insert(id, shell);
     Ok(size)
 }
 
@@ -341,15 +408,24 @@ fn pane_borrow(
 ) -> Result<(u32, u16, u16), String> {
     let sock = keeper::foreign_sock(std::path::Path::new(&socket)).map_err(|e| e.to_string())?;
     let id = panes.new_id();
+    let paint = gpu_hook(&panes, &painters, &webview, id, &on_frame);
     let sink = pane_sink(
         Arc::clone(&panes),
         id,
         on_frame,
         app,
         notes.inner().clone(),
-        painters.get(webview.label()),
+        paint.clone(),
     );
-    let mut k = keeper::Kept::attach_sock(&sock, sink).map_err(|e| e.to_string())?;
+    // The shell did not start: the painter lets go of the pane.
+    let fail = |e: String| {
+        if let Some(p) = &paint {
+            p.remove(&painters);
+        }
+        panes.early_acks.lock().remove(&id);
+        e
+    };
+    let mut k = keeper::Kept::attach_sock(&sock, sink).map_err(|e| fail(e.to_string()))?;
     k.borrowed = true;
     let (cols, rows) = (
         k.hello["cols"].as_u64().unwrap_or(80) as u16,
@@ -365,7 +441,7 @@ fn pane_borrow(
     shell.set_default_cursor(config::cursor_code(&config::load()));
     panes.sizes.lock().insert(id, (cols, rows));
     panes.borrowed.lock().insert(id);
-    panes.map.lock().insert(id, Arc::new(shell));
+    panes.insert(id, shell);
     Ok((id, cols, rows))
 }
 
@@ -411,6 +487,27 @@ fn restore_forget() {
     }
 }
 
+/// RSZ_PAINT=gpu: pane `id`'s hook into its window's painter, if the
+/// window has one. Its acks go through Panes::ack_or_hold, as the first can
+/// come before the pane is in the map.
+fn gpu_hook(
+    panes: &Arc<Panes>,
+    painters: &gpu::Painters,
+    webview: &tauri::Webview,
+    id: u32,
+    on_frame: &Channel<InvokeResponseBody>,
+) -> Option<Arc<gpu::PanePaint>> {
+    let pr = Arc::clone(panes);
+    painters
+        .pane(
+            webview.label(),
+            id,
+            on_frame,
+            Arc::new(move |seq| pr.ack_or_hold(id, seq)),
+        )
+        .map(Arc::new)
+}
+
 /// Where a pane's events go: frames to the socket (or its Channel), the
 /// rest to its Channel, notices to the desktop cards.
 fn pane_sink(
@@ -419,47 +516,30 @@ fn pane_sink(
     on_frame: Channel<InvokeResponseBody>,
     app: tauri::AppHandle,
     notes: notices::Notices,
-    gpu: Option<rsz_gpu::Gpu>,
+    paint: Option<Arc<gpu::PanePaint>>,
 ) -> Sink {
-    // RSZ_PAINT=gpu: frames go to this window's painter, which acks each
-    // one to the pane once it is on screen and tells the page (gpu.rs).
-    if let Some(g) = &gpu {
-        let (ch, pr) = (on_frame.clone(), Arc::clone(&panes_ref));
-        g.add_pane(
-            id,
-            Arc::new(move |h: &rsz_gpu::Header| {
-                if let Some(p) = pr.get(id) {
-                    p.ack(h.seq);
-                }
-                let _ = ch.send(json(&Msg::Painted {
-                    seq: h.seq,
-                    cols: h.cols,
-                    rows: h.rows,
-                    cx: h.cx,
-                    cy: h.cy,
-                    shape: h.shape,
-                    modes: h.modes,
-                    offset: h.offset,
-                    history: h.history,
-                }));
-            }),
-        );
-    }
     Arc::new(move |o| {
-        if rsz_gpu::tracing() && matches!(o, Out::Frame(_)) {
-            rsz_gpu::trace(format_args!("{:.1} out pane={id}", rsz_gpu::now_ms()));
+        if matches!(o, Out::Frame(_)) {
+            gpu::trace_out(id);
         }
-        let _ = match o {
-            Out::Frame(b) if gpu.is_some() => {
-                let g = gpu.as_ref().unwrap();
-                if let Err(e) = g.frame(id, &b) {
+        // RSZ_PAINT=gpu: frames go to this window's painter, which acks each
+        // one to the pane once it is on screen and tells the page (gpu.rs);
+        // once a failed painter has handed back, to the page as usual.
+        let o = match (o, &paint) {
+            (Out::Frame(b), Some(p)) => match p.frame(&b) {
+                gpu::Routed::Painter => return,
+                gpu::Routed::Refused(e) => {
                     log::warn!("pane {id}: the painter refused a frame: {e}");
                     if let Some(p) = panes_ref.get(id) {
                         p.redraw();
                     }
+                    return;
                 }
-                Ok(())
-            }
+                gpu::Routed::Page => Out::Frame(b),
+            },
+            (o, _) => o,
+        };
+        let _ = match o {
             Out::Frame(b) => match &panes_ref.bus {
                 Some(bus) => {
                     bus.send(id, b);
@@ -503,12 +583,9 @@ fn pane_sink(
                 {
                     r.shell_lost();
                 }
-                panes_ref.map.lock().remove(&id);
-                panes_ref.titles.lock().remove(&id);
-                panes_ref.sizes.lock().remove(&id);
-                panes_ref.launch.lock().remove(&id);
-                if let Some(g) = &gpu {
-                    g.remove_pane(id);
+                panes_ref.forget(id);
+                if let Some(p) = &paint {
+                    p.remove(&app.state::<gpu::Painters>());
                 }
                 on_frame.send(json(&Msg::Exit { code }))
             }
@@ -619,13 +696,7 @@ fn pane_queue_clear(panes: State<'_, Arc<Panes>>, id: u32) -> usize {
 
 #[tauri::command]
 fn pane_write(panes: State<'_, Arc<Panes>>, id: u32, data: String) {
-    if rsz_gpu::tracing() {
-        rsz_gpu::trace(format_args!(
-            "{:.1} write pane={id} len={}",
-            rsz_gpu::now_ms(),
-            data.len()
-        ));
-    }
+    gpu::trace_write(id, data.len());
     if let Some(p) = panes.get(id) {
         p.write(data.into_bytes());
     }
@@ -748,16 +819,14 @@ pub fn notice_effects(app: &tauri::AppHandle, effects: Vec<notices::Effect>) {
 }
 
 #[tauri::command]
-fn pane_close(panes: State<'_, Arc<Panes>>, id: u32) {
+fn pane_close(panes: State<'_, Arc<Panes>>, painters: State<'_, gpu::Painters>, id: u32) {
     if let Some(p) = panes.get(id) {
         // Another program's shell (Shell::close only lets go of it): the
         // pane goes now, as no exit will come for it.
         p.close();
         if panes.borrowed.lock().remove(&id) {
-            panes.map.lock().remove(&id);
-            panes.titles.lock().remove(&id);
-            panes.sizes.lock().remove(&id);
-            panes.launch.lock().remove(&id);
+            panes.forget(id);
+            painters.forget_pane(id);
         }
     }
 }
@@ -1444,6 +1513,8 @@ fn main() {
             gpu::gpu_style,
             gpu::gpu_layout,
             gpu::gpu_visible,
+            gpu::gpu_painted_seen,
+            gpu::gpu_released,
             pane_close,
             pane_select,
             pane_copy,
@@ -1515,6 +1586,28 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_ack_before_the_pane_is_in_the_map_is_held_then_handed_over() {
+        use super::{get_or_hold, insert_taking_held};
+        use parking_lot::Mutex;
+        use std::collections::HashMap;
+        let map: Mutex<HashMap<u32, &str>> = Mutex::default();
+        let held: Mutex<HashMap<u32, u32>> = Mutex::default();
+        // The painter acks frames 1 and 2 while the shell is starting.
+        assert_eq!(get_or_hold(&map, &held, 7, 1), None);
+        assert_eq!(get_or_hold(&map, &held, 7, 2), None);
+        // Another pane's ack is its own.
+        assert_eq!(get_or_hold(&map, &held, 8, 5), None);
+        // The shell is up: the latest held ack comes with it, once.
+        assert_eq!(insert_taking_held(&map, &held, 7, "seven"), Some(2));
+        assert_eq!(held.lock().get(&7), None);
+        // From now on acks go straight to the pane.
+        assert_eq!(get_or_hold(&map, &held, 7, 3), Some("seven"));
+        assert_eq!(held.lock().get(&7), None);
+        assert_eq!(insert_taking_held(&map, &held, 8, "eight"), Some(5));
+        assert_eq!(insert_taking_held(&map, &held, 9, "nine"), None);
+    }
+
     #[test]
     fn a_split_runs_the_program_it_split_from() {
         let v = |s: &str| Some(vec![s.to_string()]);

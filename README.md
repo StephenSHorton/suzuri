@@ -123,6 +123,19 @@ Dev knobs: `RSZ_CMD` (pane command instead of the shell), `RSZ_PANES`,
 `RSZ_BENCH=1` with `RSZ_BENCH_SECS` and `RSZ_BENCH_OUT` (latency probe),
 `RSZ_TRACE=1` (log PTY reads).
 
+Native pane painting (macOS, experimental): build with the `gpu-paint`
+feature, then run with `RSZ_PAINT=gpu`. A wgpu (Metal) painter under a
+see-through page paints the cells; the page keeps keys, IME, the mouse and
+the chrome (`crates/gpu`, `app/src/gpu.rs`). A default build has no wgpu in
+it, and without `RSZ_PAINT=gpu` nothing changes either way; if the painter
+fails, the window goes back to page painting. `RSZ_GPU_TRACE=<file>` logs
+its frame timings.
+
+```sh
+cargo build --release -p suzuri --features gpu-paint
+RSZ_PAINT=gpu ./target/release/suzuri
+```
+
 Logs: `suzuri.log` in `~/Library/Logs/suzuri` (macOS) or
 `%LOCALAPPDATA%\suzuri\logs` (Windows), `$RSZ_CONFIG_DIR/logs` when that is
 set. It rolls over to `suzuri.log.1` past 5 MB and is mirrored to stderr from

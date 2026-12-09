@@ -370,6 +370,8 @@ impl Gpu {
 
     /// Put a painter under `webview` (a WKWebView) and make the webview see
     /// through. `font` is the bundled face's file (TTF/OTF). Main thread only.
+    /// All or nothing: on an error the painter's view is out of the window
+    /// again and the webview paints its background as before.
     ///
     /// # Safety
     /// `webview` must point to a live WKWebView in a window.
@@ -377,7 +379,17 @@ impl Gpu {
     pub unsafe fn attach(webview: *mut std::ffi::c_void, font: Vec<u8>) -> Result<Gpu, String> {
         let sh = Gpu::shared();
         let (view, target) = unsafe { mac::View::under(webview)? };
-        render::spawn(Arc::clone(&sh), target, font)?;
+        if let Err(e) = render::spawn(Arc::clone(&sh), target, font) {
+            // The render thread may have started before a later step
+            // failed: stop it too.
+            sh.st.lock().closed = true;
+            sh.wake.notify_all();
+            sh.stall.notify_all();
+            view.remove();
+            return Err(e);
+        }
+        // Only now that the painter runs does the page go see-through.
+        view.see_through();
         Ok(Gpu {
             sh,
             view: Some(Arc::new(view)),
@@ -548,6 +560,23 @@ impl Gpu {
                 f(why);
             }
             None => *hook = Some(f),
+        }
+    }
+
+    /// The window was resized or moved to a screen with another backing
+    /// scale: take the surface's size and the page's top from the window
+    /// again (the page's last innerHeight stands until its next layout).
+    /// Main thread only; elsewhere it does nothing.
+    pub fn refresh_geometry(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some((size, top)) = self.view.as_ref().and_then(|v| v.geometry_again()) {
+            let mut st = self.sh.st.lock();
+            if st.size != size || st.top != top {
+                st.size = size;
+                st.top = top;
+                st.dirty = true;
+                self.sh.wake.notify_one();
+            }
         }
     }
 
