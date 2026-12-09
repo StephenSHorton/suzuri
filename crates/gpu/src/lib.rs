@@ -316,14 +316,17 @@ impl Shared {
                     st.since = None;
                     let done = st.take_pending();
                     if !done.is_empty() {
-                        if tracing() {
-                            trace(format_args!(
-                                "{:.1} stalled frames={}",
-                                now_ms(),
-                                done.len()
-                            ));
-                        }
-                        parking_lot::MutexGuard::unlocked(&mut st, || report(done));
+                        // The trace's writes too are outside the lock.
+                        parking_lot::MutexGuard::unlocked(&mut st, || {
+                            if tracing() {
+                                trace(format_args!(
+                                    "{:.1} stalled frames={}",
+                                    now_ms(),
+                                    done.len()
+                                ));
+                            }
+                            report(done)
+                        });
                     }
                 }
                 _ => {
