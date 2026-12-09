@@ -20,6 +20,17 @@
 //! has not reported a style or size yet) frames are still applied and
 //! answered at once, so a pane never waits on a window nobody sees.
 //!
+//! A pane's reports reach its [`Painted`] in the order its frames were
+//! applied, whichever thread sends them; one overtaken by a newer report is
+//! dropped (an ack covers every seq before it, and a header supersedes the
+//! last).
+//!
+//! If the painter breaks (the GPU reports an error, the display keeps
+//! refusing drawables, the render thread panics) it stops for good: every
+//! unreported frame is reported, later frames are answered at once as if
+//! nothing were drawn, and the hook set with [`Gpu::on_failed`] runs, so the
+//! app can hand painting back to the page.
+//!
 //! macOS only for now; elsewhere [`Gpu::attach`] says so and the app keeps
 //! painting in the page. The decoder ([`grid`]) builds everywhere.
 
@@ -29,7 +40,8 @@ mod mac;
 #[cfg(target_os = "macos")]
 mod render;
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, ReentrantMutex};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -37,8 +49,45 @@ pub use grid::{FrameError, Header};
 
 /// Called once a pane's frame is on screen (or, while nothing is drawn, once
 /// it is applied). Runs on the painter's thread, or the caller of
-/// [`Gpu::frame`]; never under the painter's lock.
+/// [`Gpu::frame`]; never under the painter's lock. Calls for one pane never
+/// overlap and come in the order the frames were applied.
 pub type Painted = Arc<dyn Fn(&Header) + Send + Sync>;
+
+/// Told once, with the reason, when the painter has stopped for good; see
+/// [`Gpu::on_failed`].
+pub type Failed = Box<dyn FnOnce(String) + Send>;
+
+/// A pane's way out: its [`Painted`], called in order.
+pub(crate) struct Out {
+    painted: Painted,
+    /// The ticket of the last report delivered. Held across the call, so
+    /// two threads reporting the same pane take turns; reentrant, so a
+    /// Painted that feeds the painter again cannot deadlock itself.
+    last: ReentrantMutex<Cell<u64>>,
+}
+
+impl Out {
+    fn new(painted: Painted) -> Out {
+        Out {
+            painted,
+            last: ReentrantMutex::new(Cell::new(0)),
+        }
+    }
+
+    /// Report the frame applied as `ticket`, unless a later one has been
+    /// reported already.
+    pub(crate) fn deliver(&self, ticket: u64, h: &Header) {
+        let last = self.last.lock();
+        if ticket <= last.get() {
+            return;
+        }
+        last.set(ticket);
+        (self.painted)(h);
+    }
+}
+
+/// A frame to report: where to, its ticket and header.
+pub(crate) type Report = (Arc<Out>, u64, Header);
 
 /// The page's look and cell size, in CSS pixels. Colours are RGBA.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,9 +124,13 @@ pub struct Place {
 pub(crate) struct PaneState {
     pub grid: grid::Grid,
     pub place: Option<Place>,
-    pub painted: Painted,
-    /// The last frame applied and not yet reported.
-    pub pending: Option<Header>,
+    pub out: Arc<Out>,
+    /// The last frame applied and not yet reported, with its ticket.
+    pub pending: Option<(u64, Header)>,
+    /// The ticket of the last frame applied to grid (painter-wide and
+    /// increasing, so the render thread can tell a changed grid, and a pane
+    /// added again under the same id, from the copy it holds).
+    pub ticket: u64,
 }
 
 pub(crate) struct State {
@@ -91,20 +144,29 @@ pub(crate) struct State {
     pub visible: bool,
     pub dirty: bool,
     pub closed: bool,
+    /// Why the painter stopped for good, once it has.
+    pub failed: Option<String>,
+    /// The last ticket handed out.
+    pub tickets: u64,
     /// When the oldest frame not yet on screen arrived (for the trace).
     pub since: Option<std::time::Instant>,
 }
 
 impl State {
     pub(crate) fn drawing(&self) -> bool {
-        self.visible && self.size.0 > 0 && self.size.1 > 0 && self.style.is_some() && !self.closed
+        self.visible
+            && self.size.0 > 0
+            && self.size.1 > 0
+            && self.style.is_some()
+            && !self.closed
+            && self.failed.is_none()
     }
 
     /// Every pane's unreported frame, to report outside the lock.
-    pub(crate) fn take_pending(&mut self) -> Vec<(Painted, Header)> {
+    pub(crate) fn take_pending(&mut self) -> Vec<Report> {
         self.panes
             .values_mut()
-            .filter_map(|p| p.pending.take().map(|h| (Arc::clone(&p.painted), h)))
+            .filter_map(|p| p.pending.take().map(|(t, h)| (Arc::clone(&p.out), t, h)))
             .collect()
     }
 }
@@ -121,6 +183,23 @@ pub fn trace(line: std::fmt::Arguments) {
     });
     if let Some(f) = out {
         let _ = writeln!(f.lock(), "{line}");
+    }
+}
+
+/// The trace's line for a frame reaching the painter, and for a long wait
+/// on its lock. Call after unlocking.
+fn trace_in(id: u32, waited: f64, seq: Option<u32>, bytes: usize) {
+    if !tracing() {
+        return;
+    }
+    let now = now_ms();
+    if waited > 2.0 {
+        trace(format_args!("{now:.1} lockwait pane={id} {waited:.1}"));
+    }
+    if let Some(seq) = seq {
+        trace(format_args!(
+            "{now:.1} in pane={id} seq={seq} bytes={bytes}"
+        ));
     }
 }
 
@@ -141,6 +220,36 @@ pub fn now_ms() -> f64 {
 pub(crate) struct Shared {
     pub st: Mutex<State>,
     pub wake: Condvar,
+    /// The app's hook for a failure (taken when it runs). Locked before st
+    /// when both are, never while a report runs.
+    pub on_failed: Mutex<Option<Failed>>,
+}
+
+impl Shared {
+    /// Stop painting for good: report every unreported frame (so no pane
+    /// waits on its ack), answer later frames at once, and tell the app.
+    /// Only the first failure counts. Any thread; takes the lock itself.
+    pub(crate) fn fail(&self, why: String) {
+        let done = {
+            let mut st = self.st.lock();
+            if st.failed.is_some() || st.closed {
+                return;
+            }
+            st.failed = Some(why.clone());
+            st.dirty = false;
+            st.since = None;
+            self.wake.notify_all();
+            st.take_pending()
+        };
+        if tracing() {
+            trace(format_args!("{:.1} failed {why}", now_ms()));
+        }
+        report(done);
+        let hook = self.on_failed.lock().take();
+        if let Some(f) = hook {
+            f(why);
+        }
+    }
 }
 
 /// One window's painter. Cheap to clone; every clone is the same painter.
@@ -148,18 +257,20 @@ pub(crate) struct Shared {
 pub struct Gpu {
     sh: Arc<Shared>,
     #[cfg(target_os = "macos")]
-    view: Arc<mac::View>,
+    /// None only in tests, which run the painter's bookkeeping without a
+    /// window.
+    view: Option<Arc<mac::View>>,
 }
 
-fn report(done: Vec<(Painted, Header)>) {
-    for (cb, h) in done {
-        cb(&h);
+pub(crate) fn report(done: Vec<Report>) {
+    for (out, t, h) in done {
+        out.deliver(t, &h);
     }
 }
 
 impl Gpu {
-    // Only attach (macOS) builds one today.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    // Only attach (macOS) and the tests build one.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     fn shared() -> Arc<Shared> {
         Arc::new(Shared {
             st: Mutex::new(State {
@@ -171,9 +282,12 @@ impl Gpu {
                 visible: true,
                 dirty: false,
                 closed: false,
+                failed: None,
+                tickets: 0,
                 since: None,
             }),
             wake: Condvar::new(),
+            on_failed: Mutex::new(None),
         })
     }
 
@@ -189,7 +303,7 @@ impl Gpu {
         render::spawn(Arc::clone(&sh), target, font)?;
         Ok(Gpu {
             sh,
-            view: Arc::new(view),
+            view: Some(Arc::new(view)),
         })
     }
 
@@ -207,8 +321,9 @@ impl Gpu {
             PaneState {
                 grid: grid::Grid::default(),
                 place: None,
-                painted,
+                out: Arc::new(Out::new(painted)),
                 pending: None,
+                ticket: 0,
             },
         );
     }
@@ -233,36 +348,44 @@ impl Gpu {
         let t = std::time::Instant::now();
         let mut st = self.sh.st.lock();
         let waited = t.elapsed().as_secs_f64() * 1000.0;
-        if waited > 2.0 {
-            trace(format_args!(
-                "{:.1} lockwait pane={id} {waited:.1}",
-                now_ms()
-            ));
-        }
         let drawing = st.drawing();
+        st.tickets += 1;
+        let ticket = st.tickets;
         let Some(p) = st.panes.get_mut(&id) else {
+            drop(st);
+            trace_in(id, waited, None, bytes.len());
             return Ok(());
         };
-        let h = p.grid.apply(bytes)?;
-        if tracing() {
-            trace(format_args!(
-                "{:.1} in pane={id} seq={} bytes={}",
-                now_ms(),
-                h.seq,
-                bytes.len()
-            ));
-        }
-        if drawing {
-            p.pending = Some(h);
+        let h = match p.grid.apply(bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                // Part of the frame may have landed: draw what is there.
+                p.ticket = ticket;
+                st.dirty = true;
+                self.sh.wake.notify_one();
+                drop(st);
+                trace_in(id, waited, None, bytes.len());
+                return Err(e);
+            }
+        };
+        p.ticket = ticket;
+        let seq = h.seq;
+        let now = if drawing {
+            p.pending = Some((ticket, h));
             st.since.get_or_insert(t);
-            st.dirty = true;
-            self.sh.wake.notify_one();
-            return Ok(());
-        }
-        let cb = Arc::clone(&p.painted);
+            None
+        } else {
+            Some((Arc::clone(&p.out), ticket, h))
+        };
         st.dirty = true;
+        self.sh.wake.notify_one();
         drop(st);
-        cb(&h);
+        // Traced after the lock, so the trace's own writes are not counted
+        // as time the painter held it.
+        trace_in(id, waited, Some(seq), bytes.len());
+        if let Some(r) = now {
+            report(vec![r]);
+        }
         Ok(())
     }
 
@@ -306,7 +429,7 @@ impl Gpu {
     /// starts under the title bar is taller than its page. Main thread only.
     pub fn layout(&self, places: &[Place], inner_height: f32) {
         #[cfg(target_os = "macos")]
-        let geo = self.view.geometry(inner_height);
+        let geo = self.view.as_ref().and_then(|v| v.geometry(inner_height));
         #[cfg(not(target_os = "macos"))]
         let geo: Option<((u32, u32), f32)> = {
             let _ = inner_height;
@@ -325,6 +448,33 @@ impl Gpu {
         self.sh.wake.notify_one();
     }
 
+    /// Have `f` told, once, when the painter stops for good (a GPU error,
+    /// a display that keeps refusing to draw, a panic on the render
+    /// thread), with the reason. If it already has, `f` runs now, on this
+    /// thread; otherwise it runs on the thread that hit the failure
+    /// (usually the render thread), after every unreported frame has been
+    /// reported and never under the painter's lock. From then on frames are
+    /// answered at once, unpainted, so the app should paint panes in the
+    /// page again and call [`Gpu::close`] on the main thread to take the
+    /// painter's view out of the window. A later call replaces an earlier
+    /// hook that has not run.
+    pub fn on_failed(&self, f: Failed) {
+        let mut hook = self.sh.on_failed.lock();
+        let failed = self.sh.st.lock().failed.clone();
+        match failed {
+            Some(why) => {
+                drop(hook);
+                f(why);
+            }
+            None => *hook = Some(f),
+        }
+    }
+
+    /// Why the painter stopped for good, if it has (see [`Gpu::on_failed`]).
+    pub fn failed(&self) -> Option<String> {
+        self.sh.st.lock().failed.clone()
+    }
+
     /// Stop painting and take the view out of the window (the window is
     /// closing). Unreported frames are reported. Main thread only.
     pub fn close(&self) {
@@ -335,6 +485,138 @@ impl Gpu {
         drop(st);
         report(done);
         #[cfg(target_os = "macos")]
-        self.view.remove();
+        if let Some(v) = &self.view {
+            v.remove();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A painter with no window: frames, reports and failure, no drawing.
+    fn headless() -> Gpu {
+        Gpu {
+            sh: Gpu::shared(),
+            #[cfg(target_os = "macos")]
+            view: None,
+        }
+    }
+
+    /// A frame for a 2x1 pane with this seq (from rsz-term's encoder).
+    fn frame(seq: u32) -> Vec<u8> {
+        use rsz_term::frame as f;
+        let mut b = Vec::new();
+        f::encode_header(
+            &mut b,
+            &f::FrameHeader {
+                full: true,
+                cols: 2,
+                rows: 1,
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_shape: 0,
+                modes: 0,
+                display_offset: 0,
+                history: 0,
+                seq,
+                nrows: 0,
+            },
+        );
+        f::finish_clusters(&mut b, 0, 0, &[]);
+        b
+    }
+
+    /// A pane whose reports land in the returned list.
+    fn pane(g: &Gpu, id: u32) -> Arc<Mutex<Vec<u32>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        g.add_pane(id, Arc::new(move |h: &Header| s.lock().push(h.seq)));
+        seen
+    }
+
+    fn drawing(g: &Gpu) {
+        let mut st = g.sh.st.lock();
+        st.size = (100, 100);
+        st.style = Some(Style {
+            void: [0; 4],
+            page: [0; 4],
+            selection: [0; 4],
+            px: 12.0,
+            cw: 7.0,
+            ch: 14.0,
+            base: 11.0,
+            dpr: 2.0,
+        });
+        assert!(st.drawing());
+    }
+
+    #[test]
+    fn a_stale_report_is_dropped() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&n);
+        let out = Out::new(Arc::new(move |_h: &Header| {
+            c.fetch_add(1, Ordering::SeqCst);
+        }));
+        let h = grid::decode_header(&frame(1)).unwrap();
+        out.deliver(2, &h);
+        out.deliver(1, &h);
+        out.deliver(2, &h);
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        out.deliver(3, &h);
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn frames_are_answered_at_once_while_nothing_is_drawn() {
+        let g = headless();
+        let seen = pane(&g, 1);
+        g.frame(1, &frame(5)).unwrap();
+        assert_eq!(*seen.lock(), vec![5]);
+    }
+
+    #[test]
+    fn a_report_overtaken_while_hidden_is_dropped() {
+        // The render thread took seq 1 to present; the window was hidden
+        // before it reported, and seq 2 was answered at once. Its late
+        // report of seq 1 must not reach the page after seq 2.
+        let g = headless();
+        let seen = pane(&g, 1);
+        drawing(&g);
+        g.frame(1, &frame(1)).unwrap();
+        let taken = g.sh.st.lock().take_pending();
+        g.set_visible(false);
+        g.frame(1, &frame(2)).unwrap();
+        report(taken);
+        assert_eq!(*seen.lock(), vec![2]);
+    }
+
+    #[test]
+    fn a_failure_reports_pending_frames_and_tells_the_app_once() {
+        let g = headless();
+        let seen = pane(&g, 1);
+        drawing(&g);
+        g.frame(1, &frame(7)).unwrap();
+        assert!(seen.lock().is_empty());
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = Arc::clone(&told);
+        g.on_failed(Box::new(move |why| t.lock().push(why)));
+        g.sh.fail("gpu gone".into());
+        g.sh.fail("again".into());
+        assert_eq!(*seen.lock(), vec![7]);
+        assert_eq!(*told.lock(), vec!["gpu gone".to_string()]);
+        assert_eq!(g.failed().as_deref(), Some("gpu gone"));
+        // Later frames are answered at once.
+        g.frame(1, &frame(8)).unwrap();
+        assert_eq!(*seen.lock(), vec![7, 8]);
+        // A hook set after the failure runs at once.
+        let late = Arc::new(AtomicUsize::new(0));
+        let l = Arc::clone(&late);
+        g.on_failed(Box::new(move |_| {
+            l.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(late.load(Ordering::SeqCst), 1);
     }
 }

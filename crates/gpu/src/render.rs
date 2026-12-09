@@ -403,7 +403,20 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
                 fn pthread_set_qos_class_self_np(qos: u32, rel: i32) -> i32;
             }
             unsafe { pthread_set_qos_class_self_np(0x21, 0) };
-            run(sh, surface, device, queue, format, fonts)
+            let fail = Arc::clone(&sh);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(sh, surface, device, queue, format, fonts)
+            }));
+            // Should the thread die, no pane may be left waiting on an ack,
+            // and the app must hear of it.
+            if let Err(p) = r {
+                let msg = p
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown".into());
+                fail.fail(format!("the render thread panicked: {msg}"));
+            }
         })
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -509,10 +522,10 @@ fn run(
         // Wait for something to draw.
         let size = {
             let mut st = sh.st.lock();
-            while !(st.closed || st.dirty && st.drawing()) {
+            while !(st.closed || st.failed.is_some() || st.dirty && st.drawing()) {
                 sh.wake.wait(&mut st);
             }
-            if st.closed {
+            if st.closed || st.failed.is_some() {
                 return;
             }
             st.size
@@ -640,9 +653,7 @@ fn run(
         frame.present();
         let t3 = std::time::Instant::now();
         let frames = done.len();
-        for (cb, h) in done {
-            cb(&h);
-        }
+        crate::report(done);
         if crate::tracing() {
             let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
             crate::trace(format_args!(
