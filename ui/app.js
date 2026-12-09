@@ -236,7 +236,9 @@ async function startGpu() {
     },
   )
   // Sizes: the window, #root and every pane body (gpuPanes adds them).
-  gpuResize = new ResizeObserver(gpuChanged)
+  // Layout is done when this runs, after this frame's animation frames:
+  // sync now rather than a frame later (a sash drag).
+  gpuResize = new ResizeObserver(() => gpuSync?.now())
   gpuResize.observe(root)
   addEventListener("resize", gpuChanged)
   // The theme and mode (data-astryx-theme, the --term-* and token styles)
@@ -270,7 +272,14 @@ async function startGpu() {
     document.removeEventListener("visibilitychange", onVisible)
   })
   // If the painter fails after it started, the page paints again.
-  window.__TAURI__.event.listen("gpu-failed", (e) => stopGpu(String(e.payload))).then((un) => gpuStops.push(un))
+  // The event is sent to this webview; the label check keeps another
+  // window's failure from reaching this page however listen() filters.
+  const me = window.__TAURI__.webview?.getCurrentWebview?.().label
+  window.__TAURI__.event.listen("gpu-failed", (e) => {
+    const { label, reason } = e.payload || {}
+    if (me && label && label !== me) return
+    stopGpu(String(reason))
+  }).then((un) => gpuStops.push(un))
   gpuChanged()
   return true
 }
@@ -524,7 +533,8 @@ class PaneView {
       // that was on its way when the painter failed is dropped.
       if (!gpu) return
       if (!this.disposed) this.painted(msg, performance.now())
-      if (this.id) invoke("gpu_painted_seen", { id: this.id })
+      // By the message's id: the first can come before pane_open answers.
+      invoke("gpu_painted_seen", { id: msg.id })
       return
     }
     // The view takes title, exit, img, imgdrop, imgpos and progress, then

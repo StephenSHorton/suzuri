@@ -70,29 +70,16 @@ impl Panes {
     /// Pane `id`'s shell is up: into the map, with any ack that came first.
     fn insert(&self, id: u32, shell: Shell) {
         let shell = Arc::new(shell);
-        let early = {
-            let mut map = self.map.lock();
-            map.insert(id, Arc::clone(&shell));
-            self.early_acks.lock().remove(&id)
-        };
-        if let Some(seq) = early {
+        if let Some(seq) = insert_taking_held(&self.map, &self.early_acks, id, Arc::clone(&shell)) {
             shell.ack(seq);
         }
     }
 
     /// Ack pane `id`'s frames up to `seq`, or hold the ack until the pane
-    /// is in the map (insert). The map lock spans both, so an ack is never
-    /// lost between the look and the hold.
+    /// is in the map (insert).
     fn ack_or_hold(&self, id: u32, seq: u32) {
-        let map = self.map.lock();
-        match map.get(&id).cloned() {
-            Some(p) => {
-                drop(map);
-                p.ack(seq);
-            }
-            None => {
-                self.early_acks.lock().insert(id, seq);
-            }
+        if let Some(p) = get_or_hold(&self.map, &self.early_acks, id, seq) {
+            p.ack(seq);
         }
     }
 
@@ -127,6 +114,37 @@ impl Panes {
     /// profile's shell, RSZ_CMD): the restore save keeps it (restore.rs).
     pub(crate) fn launch_of(&self, id: u32) -> Option<Vec<String>> {
         self.launch.lock().get(&id).cloned()
+    }
+}
+
+/// Put `v` in `map` and take the ack held for `id`, under `map`'s lock.
+fn insert_taking_held<V>(
+    map: &Mutex<HashMap<u32, V>>,
+    held: &Mutex<HashMap<u32, u32>>,
+    id: u32,
+    v: V,
+) -> Option<u32> {
+    let mut m = map.lock();
+    m.insert(id, v);
+    held.lock().remove(&id)
+}
+
+/// `id`'s entry, to ack outside the lock; else hold `seq` (the latest wins)
+/// for insert_taking_held. One `map` lock spans the look and the hold, so
+/// an ack is never lost between them.
+fn get_or_hold<V: Clone>(
+    map: &Mutex<HashMap<u32, V>>,
+    held: &Mutex<HashMap<u32, u32>>,
+    id: u32,
+    seq: u32,
+) -> Option<V> {
+    let m = map.lock();
+    match m.get(&id) {
+        Some(v) => Some(v.clone()),
+        None => {
+            held.lock().insert(id, seq);
+            None
+        }
     }
 }
 
@@ -1568,6 +1586,28 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_ack_before_the_pane_is_in_the_map_is_held_then_handed_over() {
+        use super::{get_or_hold, insert_taking_held};
+        use parking_lot::Mutex;
+        use std::collections::HashMap;
+        let map: Mutex<HashMap<u32, &str>> = Mutex::default();
+        let held: Mutex<HashMap<u32, u32>> = Mutex::default();
+        // The painter acks frames 1 and 2 while the shell is starting.
+        assert_eq!(get_or_hold(&map, &held, 7, 1), None);
+        assert_eq!(get_or_hold(&map, &held, 7, 2), None);
+        // Another pane's ack is its own.
+        assert_eq!(get_or_hold(&map, &held, 8, 5), None);
+        // The shell is up: the latest held ack comes with it, once.
+        assert_eq!(insert_taking_held(&map, &held, 7, "seven"), Some(2));
+        assert_eq!(held.lock().get(&7), None);
+        // From now on acks go straight to the pane.
+        assert_eq!(get_or_hold(&map, &held, 7, 3), Some("seven"));
+        assert_eq!(held.lock().get(&7), None);
+        assert_eq!(insert_taking_held(&map, &held, 8, "eight"), Some(5));
+        assert_eq!(insert_taking_held(&map, &held, 9, "nine"), None);
+    }
+
     #[test]
     fn a_split_runs_the_program_it_split_from() {
         let v = |s: &str| Some(vec![s.to_string()]);

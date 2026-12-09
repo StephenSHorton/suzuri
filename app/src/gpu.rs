@@ -90,11 +90,13 @@ impl<H> Pacer<H> {
     }
 }
 
-/// The `painted` message: the page's decodeHeader fields. The pane is
-/// acked already.
+/// The `painted` message: the pane's id (the page confirms by it, even
+/// before pane_open has answered) and the page's decodeHeader fields. The
+/// pane is acked already.
 #[derive(Serialize, Debug, Clone, Copy, PartialEq)]
 #[serde(tag = "t", rename = "painted")]
 pub(crate) struct PaintedMsg {
+    pub id: u32,
     pub seq: u32,
     pub cols: u16,
     pub rows: u16,
@@ -174,6 +176,7 @@ impl Painters {
                 Arc::new(move |h: &rsz_gpu::Header| {
                     ack(h.seq);
                     slot.offer(PaintedMsg {
+                        id,
                         seq: h.seq,
                         cols: h.cols,
                         rows: h.rows,
@@ -447,10 +450,11 @@ pub(crate) fn painter_failed(app: &tauri::AppHandle, label: &str, reason: &str) 
     if app.run_on_main_thread(move || gpu.close()).is_err() {
         log::warn!("gpu painter in {label}: could not reach the main thread to close it");
     }
+    // The label too: a page listening to every target checks it is its own.
     let _ = app.emit_to(
         tauri::EventTarget::webview(label),
         "gpu-failed",
-        reason.to_string(),
+        serde_json::json!({ "label": label, "reason": reason }),
     );
 }
 
@@ -617,6 +621,7 @@ mod tests {
     #[test]
     fn painted_message_has_the_page_fields() {
         let m = PaintedMsg {
+            id: 3,
             seq: 9,
             cols: 80,
             rows: 24,
@@ -629,6 +634,7 @@ mod tests {
         };
         let v: serde_json::Value = serde_json::to_value(m).unwrap();
         assert_eq!(v["t"], "painted");
+        assert_eq!(v["id"], 3);
         assert_eq!(v["seq"], 9);
         assert_eq!(v["history"], 6);
     }
