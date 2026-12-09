@@ -135,6 +135,15 @@ impl Grid {
         self.clusters.get(&(y, x)).map(|(w, s)| (*w, s.as_str()))
     }
 
+    /// Become a copy of `other`, reusing this grid's allocations (the
+    /// painter snapshots changed grids every frame).
+    pub fn copy_from(&mut self, other: &Grid) {
+        self.cols = other.cols;
+        self.rows = other.rows;
+        self.cells.clone_from(&other.cells);
+        self.clusters.clone_from(&other.clusters);
+    }
+
     /// The text of row y, for tests and logs ("" for blanks past the end).
     pub fn text(&self, y: u16) -> String {
         let s: String = self
@@ -429,6 +438,30 @@ mod tests {
         let mut cut = frame(10, 1, 1, &[(0, 0, line("abcdef", 1))], &[]);
         cut.truncate(cut.len() - 6);
         assert!(matches!(g.apply(&cut), Err(FrameError::Short(_))));
+    }
+
+    #[test]
+    fn copy_from_matches_the_source() {
+        let mut g = Grid::default();
+        g.apply(&frame(
+            6,
+            2,
+            1,
+            &[(0, 0, line("ab", 1)), (1, 0, line("cd", 2))],
+            &[(0, 0, 1, vec!['e' as u32, 0x301])],
+        ))
+        .unwrap();
+        // A bigger grid with other contents, so stale cells would show.
+        let mut c = Grid::default();
+        c.apply(&frame(9, 3, 1, &[(2, 0, line("zzzzzzzzz", 3))], &[]))
+            .unwrap();
+        c.copy_from(&g);
+        assert_eq!((c.cols, c.rows), (6, 2));
+        for y in 0..g.rows {
+            assert_eq!(c.row(y), g.row(y));
+        }
+        assert_eq!(c.cluster(0, 0), Some((1, "e\u{301}")));
+        assert_eq!(c.cell(0, 2), BLANK);
     }
 
     #[test]
