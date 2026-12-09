@@ -21,6 +21,9 @@ raw-window-handle = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSValue", "NSGeometry"] }
 objc2-app-kit = { version = "0.3", features = ["NSView", "NSResponder", "NSWindow", "NSScreen"] }
+# The painter's views are released on the main queue when the last
+# reference goes elsewhere.
+dispatch2 = "0.3"
 
 [dev-dependencies]
 # Test frames come from rsz-term's own encoder, so the decoder can't drift

@@ -759,7 +759,7 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
         .or(caps.formats.first().copied())
         .ok_or("the surface offers no formats")?;
     let fonts = Fonts::new(&font)?;
-    let (fail, watch) = (Arc::clone(&sh), Arc::clone(&sh));
+    let (fail, watch, life) = (Arc::clone(&sh), Arc::clone(&sh), Arc::clone(&sh));
     std::thread::Builder::new()
         .name("rsz-gpu".into())
         .spawn(move || {
@@ -784,6 +784,8 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
                     &mut inflight,
                 )
             }));
+            // The surface went with run: the painter's view may go now.
+            sh.render_ended();
             // However the thread ends short of a close, no pane may be left
             // waiting on an ack (those taken for the frame it was drawing
             // included), and the app must hear of it.
@@ -803,6 +805,7 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
             fail.fail(why);
         })
         .map_err(|e| e.to_string())?;
+    life.render_started();
     std::thread::Builder::new()
         .name("rsz-gpu-watch".into())
         .spawn(move || watch.watch())

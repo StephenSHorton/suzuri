@@ -276,6 +276,54 @@ pub(crate) struct Shared {
     /// The app's hook for a failure (taken when it runs). Locked before st
     /// when both are, never while a report runs.
     pub on_failed: Mutex<Option<Failed>>,
+    /// The render thread's life, and the painter's view waiting on its end
+    /// to be released (Shared::release_view).
+    #[cfg(target_os = "macos")]
+    pub render: Mutex<RenderLife>,
+}
+
+/// Whether the render thread runs, for the painter's view: wgpu's surface
+/// keeps an eye on the view's layer, so the view is released only once the
+/// thread (and its surface) is gone.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub(crate) struct RenderLife {
+    pub started: bool,
+    pub ended: bool,
+    /// Out of the window, waiting for the thread to end.
+    pub view: Option<mac::MainOnly>,
+}
+
+#[cfg(target_os = "macos")]
+impl Shared {
+    /// The painter's view is out of the window: released now if the
+    /// render thread never started or has ended, else when it ends (on the
+    /// main thread either way, MainOnly).
+    pub(crate) fn release_view(&self, view: mac::MainOnly) {
+        let mut r = self.render.lock();
+        if r.started && !r.ended {
+            r.view = Some(view);
+            return;
+        }
+        drop(r);
+        drop(view);
+    }
+
+    /// The render thread has spawned.
+    pub(crate) fn render_started(&self) {
+        self.render.lock().started = true;
+    }
+
+    /// The render thread is done with its surface: a view waiting on it
+    /// goes (its release sent to the main thread).
+    pub(crate) fn render_ended(&self) {
+        let view = {
+            let mut r = self.render.lock();
+            r.ended = true;
+            r.view.take()
+        };
+        drop(view);
+    }
 }
 
 // Only the render thread (macOS) and the tests use these.
@@ -399,6 +447,8 @@ impl Gpu {
             wake: Condvar::new(),
             stall: Condvar::new(),
             on_failed: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            render: Mutex::new(RenderLife::default()),
         })
     }
 
@@ -419,7 +469,9 @@ impl Gpu {
             sh.st.lock().closed = true;
             sh.wake.notify_all();
             sh.stall.notify_all();
-            view.remove();
+            if let Some(v) = view.remove() {
+                sh.release_view(v);
+            }
             return Err(e);
         }
         // Only now that the painter runs does the page go see-through.
@@ -639,8 +691,8 @@ impl Gpu {
         drop(st);
         report(done);
         #[cfg(target_os = "macos")]
-        if let Some(v) = &self.view {
-            v.remove();
+        if let Some(v) = self.view.as_ref().and_then(|v| v.remove()) {
+            self.sh.release_view(v);
         }
     }
 }

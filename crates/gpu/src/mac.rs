@@ -9,11 +9,49 @@ use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-/// The painter's NSView. Held as a raw pointer so the painter can be shared
-/// across threads; it is only dereferenced on the main thread.
+/// A strong reference to an AppKit view that the painter, shared across
+/// threads, holds. The view is only touched on the main thread ([`get`]
+/// asks for the marker), and its last release happens there too: dropped
+/// on another thread, the release is sent to the main queue.
+///
+/// [`get`]: MainOnly::get
+pub(crate) struct MainOnly(Option<Retained<NSView>>);
+
+// Only touched on the main thread (get takes a MainThreadMarker), and
+// released there (Drop).
+unsafe impl Send for MainOnly {}
+
+impl MainOnly {
+    pub(crate) fn get(&self, _mtm: MainThreadMarker) -> &NSView {
+        self.0.as_deref().expect("only Drop takes the view")
+    }
+}
+
+impl Drop for MainOnly {
+    fn drop(&mut self) {
+        if MainThreadMarker::new().is_some() {
+            return; // released here, as the field drops
+        }
+        // Held only to be dropped.
+        struct Release(#[allow(dead_code)] Retained<NSView>);
+        // Sent to the main queue only to be released there.
+        unsafe impl Send for Release {}
+        if let Some(v) = self.0.take() {
+            let r = Release(v);
+            dispatch2::DispatchQueue::main().exec_async(move || drop(r));
+        }
+    }
+}
+
+/// The painter's NSView, and the WKWebView it sits under. Both are held
+/// (retained) until [`View::remove`], which lets go of them on the main
+/// thread: the webview is never messaged after it is gone, and the view
+/// does not leak. Every AppKit call is on the main thread.
 pub(crate) struct View {
-    view: NonNull<NSView>,
-    webview: NonNull<NSView>,
+    /// The painter's view; taken by remove, for the painter to release
+    /// once the render thread no longer draws into its layer.
+    view: Mutex<Option<MainOnly>>,
+    webview: Mutex<Option<MainOnly>>,
     /// The webview's drawsBackground before see_through, to put back.
     drew: Mutex<Option<bool>>,
     /// How far the page starts below the webview's top, in points (a
@@ -21,10 +59,6 @@ pub(crate) struct View {
     /// or scale change measures again with it.
     inset: Mutex<f64>,
 }
-
-// Only used on the main thread (checked with MainThreadMarker at each use).
-unsafe impl Send for View {}
-unsafe impl Sync for View {}
 
 /// What the renderer draws into: the view's handle for wgpu.
 pub(crate) struct Target(pub NonNull<c_void>);
@@ -39,8 +73,8 @@ impl View {
     pub(crate) unsafe fn under(webview: *mut c_void) -> Result<(View, Target), String> {
         let mtm =
             MainThreadMarker::new().ok_or("the painter must be attached on the main thread")?;
-        let web = NonNull::new(webview as *mut NSView).ok_or("no webview")?;
-        let wv: &NSView = unsafe { web.as_ref() };
+        // Held for as long as the painter is in the window (remove).
+        let wv = unsafe { Retained::retain(webview as *mut NSView) }.ok_or("no webview")?;
         let parent = unsafe { wv.superview() }.ok_or("the webview has no superview")?;
         let view = NSView::initWithFrame(NSView::alloc(mtm), wv.frame());
         view.setAutoresizingMask(
@@ -48,18 +82,18 @@ impl View {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         view.setWantsLayer(true);
-        parent.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, Some(wv));
-        let raw = Retained::into_raw(view);
-        // Never null (into_raw of a Retained); nothing can fail past here.
-        let ptr = unsafe { NonNull::new_unchecked(raw) };
+        parent.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, Some(&wv));
+        // Valid while the View holds `view`: until remove, and the surface
+        // is made from it on this thread, in attach, before then.
+        let target = Target(NonNull::from(&*view).cast());
         Ok((
             View {
-                view: ptr,
-                webview: web,
+                view: Mutex::new(Some(MainOnly(Some(view)))),
+                webview: Mutex::new(Some(MainOnly(Some(wv)))),
                 drew: Mutex::new(None),
                 inset: Mutex::new(0.0),
             },
-            Target(ptr.cast()),
+            target,
         ))
     }
 
@@ -68,40 +102,25 @@ impl View {
     /// transparent windows use, macOSPrivateApi), so the page shows the
     /// painter wherever it leaves the page clear. remove puts it back.
     pub(crate) fn see_through(&self) {
-        if MainThreadMarker::new().is_none() {
+        let Some(mtm) = MainThreadMarker::new() else {
             return;
-        }
+        };
+        let web = self.webview.lock();
+        let Some(wv) = web.as_ref().map(|w| w.get(mtm)) else {
+            return; // removed
+        };
         let mut drew = self.drew.lock();
         if drew.is_none() {
-            *drew = Some(self.draws_background().unwrap_or(true));
+            *drew = Some(draws_background(wv).unwrap_or(true));
         }
-        self.set_draws_background(false);
-    }
-
-    fn key() -> Retained<objc2_foundation::NSString> {
-        objc2_foundation::NSString::from_str("drawsBackground")
-    }
-
-    fn draws_background(&self) -> Option<bool> {
-        let wv = self.webview.as_ptr() as *mut AnyObject;
-        let v: Option<Retained<AnyObject>> = unsafe { msg_send![wv, valueForKey: &*Self::key()] };
-        let v = v?;
-        Some(unsafe { msg_send![&*v, boolValue] })
-    }
-
-    fn set_draws_background(&self, on: bool) {
-        let wv = self.webview.as_ptr() as *mut AnyObject;
-        let n = objc2_foundation::NSNumber::new_bool(on);
-        unsafe {
-            let _: () = msg_send![wv, setValue: &*n, forKey: &*Self::key()];
-        }
+        set_draws_background(wv, false);
     }
 
     /// The surface's size in device pixels and the page's top in it, with
     /// the view kept on the webview's frame. None off the main thread.
     pub(crate) fn geometry(&self, inner_height: f32) -> Option<((u32, u32), f32)> {
-        MainThreadMarker::new()?;
-        let b = unsafe { self.webview.as_ref() }.bounds();
+        let mtm = MainThreadMarker::new()?;
+        let b = self.webview.lock().as_ref()?.get(mtm).bounds();
         // A webview under the title bar is taller than its page: the page
         // starts that much lower (Tauri's overlay title bar has none).
         let inset = if inner_height > 0.0 {
@@ -121,8 +140,11 @@ impl View {
         self.measure(inset)
     }
 
+    /// None off the main thread, and once removed.
     fn measure(&self, inset: f64) -> Option<((u32, u32), f32)> {
-        let (v, w) = unsafe { (self.view.as_ref(), self.webview.as_ref()) };
+        let mtm = MainThreadMarker::new()?;
+        let (view, web) = (self.view.lock(), self.webview.lock());
+        let (v, w) = (view.as_ref()?.get(mtm), web.as_ref()?.get(mtm));
         if v.frame() != w.frame() {
             v.setFrame(w.frame());
         }
@@ -134,16 +156,40 @@ impl View {
         Some(device_geometry(b.size.width, b.size.height, inset, scale))
     }
 
-    /// Take the view out of the window and let the webview paint its
-    /// background again. Main thread only.
-    pub(crate) fn remove(&self) {
-        if MainThreadMarker::new().is_none() {
-            return;
+    /// Take the view out of the window, let the webview paint its
+    /// background again and let go of the webview. Main thread only; once
+    /// (a later call does nothing). Returns the painter's view, out of the
+    /// window, for the caller to release once nothing draws into its layer
+    /// (wgpu's surface watches the view's layer: it must outlive it).
+    pub(crate) fn remove(&self) -> Option<MainOnly> {
+        let mtm = MainThreadMarker::new()?;
+        if let Some(web) = self.webview.lock().take()
+            && let Some(drew) = self.drew.lock().take()
+        {
+            set_draws_background(web.get(mtm), drew);
         }
-        if let Some(drew) = self.drew.lock().take() {
-            self.set_draws_background(drew);
-        }
-        unsafe { self.view.as_ref() }.removeFromSuperview();
+        let view = self.view.lock().take()?;
+        view.get(mtm).removeFromSuperview();
+        Some(view)
+    }
+}
+
+fn key() -> Retained<objc2_foundation::NSString> {
+    objc2_foundation::NSString::from_str("drawsBackground")
+}
+
+fn draws_background(wv: &NSView) -> Option<bool> {
+    let wv = wv as *const NSView as *mut AnyObject;
+    let v: Option<Retained<AnyObject>> = unsafe { msg_send![wv, valueForKey: &*key()] };
+    let v = v?;
+    Some(unsafe { msg_send![&*v, boolValue] })
+}
+
+fn set_draws_background(wv: &NSView, on: bool) {
+    let wv = wv as *const NSView as *mut AnyObject;
+    let n = objc2_foundation::NSNumber::new_bool(on);
+    unsafe {
+        let _: () = msg_send![wv, setValue: &*n, forKey: &*key()];
     }
 }
 
