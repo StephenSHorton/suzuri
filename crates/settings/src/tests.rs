@@ -341,6 +341,15 @@ fn rain_is_off_unless_asked_for() {
 }
 
 #[test]
+fn paint_is_native_unless_turned_off() {
+    assert_eq!(normalize(json!({}))["paint"], "native");
+    assert_eq!(normalize(json!({"paint": " Page "}))["paint"], "page");
+    assert_eq!(normalize(json!({"paint": "native"}))["paint"], "native");
+    assert_eq!(normalize(json!({"paint": "gpu"}))["paint"], "native");
+    assert_eq!(normalize(json!({"paint": false}))["paint"], "native");
+}
+
+#[test]
 fn animate_unfocused_and_restore_sessions_default_on() {
     for k in ["animate_unfocused", "restore_sessions"] {
         assert_eq!(normalize(json!({}))[k], true);

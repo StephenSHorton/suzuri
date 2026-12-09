@@ -52,6 +52,7 @@ write atomically (temp file, then rename).
 | `ui_theme` | `UI_THEMES` (Astryx themes), labels `UI_THEME_LABELS` | neutral |
 | `ui_mode` | `UI_MODES`: dark, light, system | dark |
 | `shell_ambient` | `AMBIENTS`: none, rain (falling code over the terminal) | none |
+| `paint` | `PAINTERS`: native (the app's GPU painter, Suzuri on macOS), page (the webview's canvases); no native painter means page either way | native |
 | `ui_text_size` | `TEXT_SIZES` (the window chrome's text) | xl |
 | `notice_position` | `NOTICE_POSITIONS` (screen corners) | bottom-left |
 | `animate_unfocused` | bool | true |

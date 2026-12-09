@@ -57,6 +57,11 @@ pub const UI_MODE_LABELS: &[&str] = &["Dark", "Light", "System"];
 /// What moves over the terminal (Go's shell_ambient): nothing, or falling
 /// code in the theme's colours. The first is the default.
 pub const AMBIENTS: &[&str] = &["none", "rain"];
+/// Who draws the terminal's cells: "native", the app's own GPU painter
+/// (Suzuri on macOS), or "page", the webview's canvases. The first is the
+/// default; a system or build with no native painter uses the page either
+/// way.
+pub const PAINTERS: &[&str] = &["native", "page"];
 /// Go suzuri's terminal theme and ANSI map, replaced by ui_theme: dropped
 /// from the file on load.
 const RETIRED_KEYS: &[&str] = &["theme", "shell_ansi_map"];
@@ -266,6 +271,10 @@ pub fn normalize(v: Value) -> Value {
         .filter(|a| AMBIENTS.contains(&a.as_str()))
         .unwrap_or_else(|| AMBIENTS[0].into());
     m.insert("shell_ambient".into(), ambient.into());
+    let paint = s(&m, "paint")
+        .filter(|p| PAINTERS.contains(&p.as_str()))
+        .unwrap_or_else(|| PAINTERS[0].into());
+    m.insert("paint".into(), paint.into());
 
     // Go's Bg anim: keep animating while another app has focus.
     let anim = m
