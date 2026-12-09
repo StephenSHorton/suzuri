@@ -60,7 +60,7 @@ pub(crate) struct Panes {
     /// Panes on a shell another program keeps (Hearth's open_kept): closing
     /// one lets go of the shell, it never ends it.
     borrowed: Mutex<std::collections::HashSet<u32>>,
-    /// RSZ_PAINT=gpu: each pane still opening (its painter hook is set,
+    /// Native painting: each pane still opening (its painter hook is set,
     /// its shell not yet in `map`), with the latest ack the painter gave it
     /// meanwhile (its first frame can be painted while its shell is still
     /// starting); `insert` hands it over. An id is here only while it
@@ -509,7 +509,7 @@ fn restore_forget() {
     }
 }
 
-/// RSZ_PAINT=gpu: pane `id`'s hook into its window's painter, if the
+/// Native painting: pane `id`'s hook into its window's painter, if the
 /// window has one. Its acks go through Panes::ack_or_hold, as the first can
 /// come before the pane is in the map.
 fn gpu_hook(
@@ -550,7 +550,7 @@ fn pane_sink(
         if matches!(o, Out::Frame(_)) {
             gpu::trace_out(id);
         }
-        // RSZ_PAINT=gpu: frames go to this window's painter, which acks each
+        // Native painting: frames go to this window's painter, which acks each
         // one to the pane once it is on screen and tells the page (gpu.rs);
         // once a failed painter has handed back, to the page as usual.
         let o = match (o, &paint) {
