@@ -316,6 +316,10 @@ function undoGpu() {
   for (const stop of gpuStops.splice(0)) stop()
   document.documentElement.classList.remove("gpu")
 }
+// Set once the page has taken painting back from a failed painter
+// (gpu_released answered): a pane that gets its id after that asks for a
+// full frame (Pane.ready), as its first one may have gone to the painter.
+let gpuHandedBack = false
 // The painter failed (app/src/gpu.rs painter_failed; its view is out of
 // the window already): every view paints its own frames again, then each
 // pane sends a full frame once Rust routes frames here (gpu_released).
@@ -329,7 +333,9 @@ async function stopGpu(reason) {
   // The page painter's own transport: the frame socket, when Rust has one.
   if (bootWs && !frameSock) connectFrames(bootWs)
   await invoke("gpu_released").catch((e) => log("gpu_released", String(e)))
-  for (const p of panes) if (p.id && !p.disposed) invoke("pane_redraw", { id: p.id })
+  gpuHandedBack = true
+  // Every pane with an id now; one still opening asks in ready().
+  for (const p of everyPane()) if (p.id && !p.disposed) invoke("pane_redraw", { id: p.id })
 }
 
 // The worker painted these panes' frames, ending at m.at (epoch ms).
@@ -537,6 +543,9 @@ class PaneView {
     }
     for (const [buf, off] of early.get(this.id) || []) this.enqueue(buf, off)
     early.delete(this.id)
+    // The painter failed while this pane opened: its first frame may have
+    // gone to it (stopGpu asked only panes that had ids).
+    if (gpuHandedBack) invoke("pane_redraw", { id: this.id })
     // The view measured before the pane had an id: its cell size, and a fit
     // that came out other than the size it opened at.
     if (this.cell) invoke("pane_cell_px", { id: this.id, w: this.cell[0], h: this.cell[1] })
