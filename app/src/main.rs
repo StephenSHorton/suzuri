@@ -895,7 +895,12 @@ fn config_set(
 /// What the Settings screen offers and where the file is.
 #[tauri::command]
 fn config_meta() -> serde_json::Value {
-    config::meta()
+    let mut m = config::meta();
+    // Settings › Look shows Native painting only where there is a painter
+    // (macOS builds with gpu-paint). Here, not in rsz-settings' meta, which
+    // Hearth shares.
+    m["native_paint"] = gpu::AVAILABLE.into();
+    m
 }
 
 fn clip_write(text: &str) -> Result<(), String> {
@@ -1248,11 +1253,13 @@ struct Boot {
     home: String,
     /// Debug builds: RSZ_UI_TEST names a ui/selftest.js scenario to run.
     ui_test: String,
-    /// "main" (default): the UI thread paints in requestAnimationFrame.
-    /// RSZ_PAINT=worker: an OffscreenCanvas worker paints. It measured no
-    /// faster on the Mac or Windows and costs 65-100 MB (#289), so it is
-    /// opt-in.
-    paint: String,
+    /// "gpu": the native painter (gpu.rs; macOS, Settings › Look › Native
+    /// painting, on by default). "main": the UI thread paints in
+    /// requestAnimationFrame. RSZ_PAINT=worker: an OffscreenCanvas worker
+    /// paints. It measured no faster on the Mac or Windows and costs
+    /// 65-100 MB (#289), so it is opt-in. RSZ_PAINT=gpu or page overrides
+    /// the setting (gpu::mode).
+    paint: &'static str,
 }
 
 #[tauri::command]
@@ -1283,7 +1290,7 @@ fn boot(panes: State<'_, Arc<Panes>>) -> Boot {
         } else {
             String::new()
         },
-        paint: std::env::var("RSZ_PAINT").unwrap_or_else(|_| "main".into()),
+        paint: gpu::current_mode(),
     }
 }
 
@@ -1545,6 +1552,7 @@ fn main() {
             gpu::gpu_visible,
             gpu::gpu_painted_seen,
             gpu::gpu_released,
+            gpu::gpu_stop,
             pane_close,
             pane_select,
             pane_copy,
