@@ -3,14 +3,15 @@
 //! clipped to it), presents, then reports the frames it showed.
 
 use crate::boxdraw;
+use crate::fonts::{self, Fonts, Ink, Text};
 use crate::grid::Grid;
-use crate::grid::{A_HIDDEN, A_SELECTED, A_STRIKE, A_UNDERLINE, DEFAULT_BG};
+use crate::grid::{A_BOLD, A_HIDDEN, A_ITALIC, A_SELECTED, A_STRIKE, A_UNDERLINE, DEFAULT_BG};
 use crate::mac::Target;
 use crate::{Place, Shared, State, Style};
-use ab_glyph::{Font, FontVec, PxScale, point};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The atlas's slot pairs per row, at most, and its rows to start with.
@@ -18,13 +19,23 @@ use std::time::{Duration, Instant};
 /// glyph fits wherever a narrow one did and eviction is one uniform pool.
 const PAIRS: u32 = 32;
 const START_ROWS: u32 = 64;
+/// The colour atlas starts smaller: emoji are few next to text.
+const START_COLOR_ROWS: u32 = 4;
 /// The glyph index of a solid fill; atlas indices stay below it.
 const SOLID: u32 = 0xffff;
 const WIDE: u32 = 1 << 30;
 /// Bit 29 marks a shade (░▒▓): a solid fill inked as a checkerboard of
 /// squares the low 16 bits wide, from the instance's top left.
 const SHADE: u32 = 1 << 29;
+/// Bit 28 marks a colour glyph: its index is in the colour atlas, and it is
+/// drawn as it is rather than tinted.
+const COLOR: u32 = 1 << 28;
 const MAX_INSTANCES: u64 = 400_000;
+/// Clusters named at once before the names start over (see
+/// Glyphs::next_frame); a cluster's key is its name.
+const MAX_CLUSTERS: usize = 1 << 14;
+/// Keys whose kind (coverage or colour) is remembered, at most.
+const MAX_KINDS: usize = 1 << 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -40,9 +51,11 @@ struct Inst {
 struct Uni {
     screen: [f32; 2],
     slot: [f32; 2],
+    /// The coverage atlas's size, and the colour atlas's.
     atlas: [f32; 2],
+    catlas: [f32; 2],
     cols: f32,
-    _p: f32,
+    _p: [f32; 3],
 }
 
 fn rgba(c: [u8; 4]) -> u32 {
@@ -52,63 +65,6 @@ fn rgba(c: [u8; 4]) -> u32 {
 /// A frame colour (0xRRGGBB), opaque.
 fn rgb(v: u32) -> u32 {
     rgba([(v >> 16) as u8, (v >> 8) as u8, v as u8, 255])
-}
-
-/// Faces to fall back on for what the bundled face lacks, loaded on first
-/// need: CJK, symbols, then the widest coverage macOS ships.
-const FALLBACKS: &[&str] = &[
-    "/System/Library/Fonts/Menlo.ttc",
-    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-    "/System/Library/Fonts/Apple Symbols.ttf",
-    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-];
-
-/// The faces in use. ab_glyph reads a glyph's outline only when it is
-/// drawn, so a large fallback costs about its file size, not a parse of
-/// every glyph (fontdue's eager load took ~700 MB for these four).
-struct Fonts {
-    main: FontVec,
-    /// One entry per FALLBACKS face: None until first needed, then the
-    /// face, or None inside when it failed to load.
-    fallback: Vec<Option<Option<FontVec>>>,
-}
-
-impl Fonts {
-    fn new(bytes: &[u8]) -> Result<Fonts, String> {
-        let main = FontVec::try_from_vec(bytes.to_vec()).map_err(|e| format!("font: {e}"))?;
-        Ok(Fonts {
-            main,
-            fallback: FALLBACKS.iter().map(|_| None).collect(),
-        })
-    }
-
-    /// The face that has c, else the main face (which draws its notdef).
-    /// Fallback faces load one at a time, only when the ones before them
-    /// lack c.
-    fn for_char(&mut self, c: char) -> &FontVec {
-        if self.main.glyph_id(c).0 != 0 {
-            return &self.main;
-        }
-        let mut found = None;
-        for (i, path) in FALLBACKS.iter().enumerate() {
-            let face = self.fallback[i].get_or_insert_with(|| {
-                std::fs::read(path)
-                    .ok()
-                    .and_then(|b| FontVec::try_from_vec_and_index(b, 0).ok())
-            });
-            if face.as_ref().is_some_and(|f| f.glyph_id(c).0 != 0) {
-                found = Some(i);
-                break;
-            }
-        }
-        match found {
-            Some(i) => self.fallback[i]
-                .as_ref()
-                .and_then(|f| f.as_ref())
-                .unwrap_or(&self.main),
-            None => &self.main,
-        }
-    }
 }
 
 /// What [`Slots::get`] found.
@@ -153,9 +109,15 @@ impl<K: std::hash::Hash + Eq + Copy> Slots<K> {
         self.frame += 1;
     }
 
+    /// k's slot if it holds one, marked used this frame.
+    fn touch(&mut self, k: K) -> Option<u32> {
+        let s = *self.map.get(&k)?;
+        self.used[s as usize] = self.frame;
+        Some(s)
+    }
+
     fn get(&mut self, k: K) -> Got {
-        if let Some(&s) = self.map.get(&k) {
-            self.used[s as usize] = self.frame;
+        if let Some(s) = self.touch(k) {
             return Got::Hit(s);
         }
         let s = match self.free.pop() {
@@ -201,6 +163,17 @@ impl<K: std::hash::Hash + Eq + Copy> Slots<K> {
         true
     }
 
+    /// Free every slot whose key matches (between frames only: nothing
+    /// may point at them).
+    fn drop_where(&mut self, f: impl Fn(&K) -> bool) {
+        for (s, k) in self.keys.iter_mut().enumerate() {
+            if k.as_ref().is_some_and(&f) {
+                self.map.remove(&k.take().expect("checked"));
+                self.free.push(s as u32);
+            }
+        }
+    }
+
     /// Room for more slots (the atlas grew).
     fn grow(&mut self, cap: u32) {
         self.cap = self.cap.max(cap);
@@ -211,25 +184,38 @@ impl<K: std::hash::Hash + Eq + Copy> Slots<K> {
     }
 }
 
-/// The glyph atlas: one entry per (char, wide), drawn the first time it is
-/// needed, in a pair of cell-sized slots. It starts small, grows (keeping
-/// what it holds) when a single frame needs more than it has, up to the
-/// device's texture limit, and otherwise evicts what has gone unused.
+/// A glyph's atlas key: what it draws (a code point, or CLUSTER_BASE plus
+/// the cluster's name) and how (fonts::BOLD, fonts::ITALIC, and WIDE_KEY).
+type Key = (u32, u8);
+const WIDE_KEY: u8 = 4;
+/// Cluster names start past the last code point.
+const CLUSTER_BASE: u32 = 0x11_0000;
+
+/// One glyph atlas texture: coverage (R8) or colour (RGBA8), entries of a
+/// pair of cell-sized slots. It starts small, grows (keeping what it holds)
+/// when a single frame needs more than it has, up to the device's texture
+/// limit, and otherwise evicts what has gone unused.
 struct Atlas {
     tex: wgpu::Texture,
     view: wgpu::TextureView,
     slot: (u32, u32),
-    px: f32,
-    base: f32,
-    slots: Slots<(char, bool)>,
+    slots: Slots<Key>,
     /// Pairs per row (the shader's columns are twice this), rows now, and
     /// the most rows the device and the 16-bit glyph index allow.
     pairs: u32,
     rows: u32,
     max_rows: u32,
-    generation: u64,
+    format: wgpu::TextureFormat,
     /// Bumped whenever the texture is replaced (the bind group must be).
     version: u64,
+}
+
+/// Atlas versions, unique across every atlas the process makes, so a bind
+/// group is never reused for another atlas's texture.
+static VERSIONS: AtomicU64 = AtomicU64::new(1);
+
+fn next_version() -> u64 {
+    VERSIONS.fetch_add(1, Ordering::Relaxed)
 }
 
 /// How an atlas fits the device: slot size, pairs per row, rows to start
@@ -243,7 +229,12 @@ fn atlas_shape(slot: (u32, u32), max_dim: u32) -> ((u32, u32), u32, u32, u32) {
     (slot, pairs, START_ROWS.min(max_rows), max_rows)
 }
 
-fn atlas_texture(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
+fn atlas_texture(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("rsz-gpu glyphs"),
         size: wgpu::Extent3d {
@@ -254,7 +245,7 @@ fn atlas_texture(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC,
@@ -266,35 +257,51 @@ impl Atlas {
     fn new(
         device: &wgpu::Device,
         st: &Style,
-        generation: u64,
         max_dim: u32,
-        version: u64,
+        format: wgpu::TextureFormat,
+        start_rows: u32,
     ) -> Atlas {
         let want = (
             (st.cw * st.dpr).ceil().max(1.0) as u32,
             (st.ch * st.dpr).ceil().max(1.0) as u32,
         );
         let (slot, pairs, rows, max_rows) = atlas_shape(want, max_dim);
-        let tex = atlas_texture(device, 2 * pairs * slot.0, rows * slot.1);
+        let rows = rows.min(start_rows).max(1);
+        let tex = atlas_texture(device, 2 * pairs * slot.0, rows * slot.1, format);
         let view = tex.create_view(&Default::default());
         Atlas {
             tex,
             view,
             slot,
-            px: st.px * st.dpr,
-            base: (st.base * st.dpr).round(),
             slots: Slots::new(pairs * rows),
             pairs,
             rows,
             max_rows,
-            generation,
-            version,
+            format,
+            version: next_version(),
+        }
+    }
+
+    /// Bytes a texel.
+    fn bpp(&self) -> u32 {
+        if self.format == wgpu::TextureFormat::R8Unorm {
+            1
+        } else {
+            4
         }
     }
 
     /// The shader's columns of cell-sized slots.
     fn cols(&self) -> u32 {
         2 * self.pairs
+    }
+
+    /// The texture's size in texels.
+    fn size(&self) -> [f32; 2] {
+        [
+            (self.cols() * self.slot.0) as f32,
+            (self.rows * self.slot.1) as f32,
+        ]
     }
 
     /// The shader's index of entry e: its left slot.
@@ -310,7 +317,7 @@ impl Atlas {
             return false;
         }
         let w = self.cols() * self.slot.0;
-        let tex = atlas_texture(device, w, rows * self.slot.1);
+        let tex = atlas_texture(device, w, rows * self.slot.1, self.format);
         let mut enc = device.create_command_encoder(&Default::default());
         enc.copy_texture_to_texture(
             self.tex.as_image_copy(),
@@ -328,62 +335,36 @@ impl Atlas {
         self.tex = tex;
         self.rows = rows;
         self.slots.grow(self.pairs * rows);
-        self.version += 1;
+        self.version = next_version();
         true
     }
 
-    /// c's shader index, drawn into the atlas the first time. None only
-    /// when one frame needs more glyphs than the largest atlas holds.
-    fn get(
+    /// A slot pair for k, growing the texture when every slot is in use
+    /// this frame: the entry and whether it is new (to be drawn). None only
+    /// when one frame needs more than the largest atlas holds.
+    fn slot_for(
         &mut self,
-        c: char,
-        wide: bool,
-        fonts: &mut Fonts,
+        k: Key,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-    ) -> Option<u32> {
-        let e = loop {
-            match self.slots.get((c, wide)) {
-                Got::Hit(e) => return Some(self.index(e)),
-                Got::New(e) => break e,
+    ) -> Option<(u32, bool)> {
+        loop {
+            match self.slots.get(k) {
+                Got::Hit(e) => return Some((self.index(e), false)),
+                Got::New(e) => return Some((self.index(e), true)),
                 Got::Full => {
                     if !self.grow(device, queue) {
                         return None;
                     }
                 }
             }
-        };
-        let i = self.index(e);
-        let (sw, sh) = self.slot;
-        // Always the pair, so a narrow glyph clears what a wide one left.
-        let w = 2 * sw;
-        let draw_w = if wide { w } else { sw };
-        let font = fonts.for_char(c);
-        let mut out = vec![0u8; (w * sh) as usize];
-        // px is the em size; ab_glyph scales by ascent - descent.
-        let em = font.units_per_em().unwrap_or(1000.0);
-        let scale = PxScale::from(self.px * font.height_unscaled() / em);
-        let glyph = font
-            .glyph_id(c)
-            .with_scale_and_position(scale, point(0.0, 0.0));
-        if let Some(g) = font.outline_glyph(glyph) {
-            let b = g.px_bounds();
-            // Baseline at the page's; a wide glyph from a fallback face is
-            // centred in its two cells.
-            let top = self.base as i32 + b.min.y.floor() as i32;
-            let left = if wide {
-                ((draw_w as f32 - b.width()) / 2.0).max(0.0) as i32
-            } else {
-                (b.min.x.floor() as i32).max(0)
-            };
-            g.draw(|x, y, v| {
-                let (cx, cy) = (x as i32 + left, y as i32 + top);
-                if cx < 0 || cy < 0 || cx >= draw_w as i32 || cy >= sh as i32 {
-                    return;
-                }
-                out[(cy as u32 * w + cx as u32) as usize] = (v.clamp(0.0, 1.0) * 255.0) as u8;
-            });
         }
+    }
+
+    /// Put a drawn pair (2*slot.0 by slot.1 texels) at shader index i.
+    fn write(&self, i: u32, texels: &[u8], queue: &wgpu::Queue) {
+        let (sw, sh) = self.slot;
+        let w = 2 * sw;
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.tex,
@@ -395,10 +376,10 @@ impl Atlas {
                 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &out,
+            texels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(w),
+                bytes_per_row: Some(w * self.bpp()),
                 rows_per_image: Some(sh),
             },
             wgpu::Extent3d {
@@ -407,7 +388,134 @@ impl Atlas {
                 depth_or_array_layers: 1,
             },
         );
-        Some(i)
+    }
+}
+
+/// Every glyph the painter has drawn for one look: the faces, a coverage
+/// atlas for text and a colour atlas for emoji. Rebuilt when the style's
+/// generation changes (font, size, cell or pixel ratio).
+struct Glyphs {
+    mono: Atlas,
+    color: Atlas,
+    fonts: Fonts,
+    cell: fonts::Cell,
+    generation: u64,
+    /// Whether a key was drawn in colour, so a hit needs no drawing to know
+    /// which atlas to look in.
+    kinds: HashMap<Key, bool>,
+    /// Cluster text to its name (CLUSTER_BASE + n in a key).
+    clusters: HashMap<Box<str>, u32>,
+}
+
+impl Glyphs {
+    fn new(
+        device: &wgpu::Device,
+        st: &Style,
+        generation: u64,
+        max_dim: u32,
+        gohu: &[u8],
+    ) -> Result<Glyphs, String> {
+        let mono = Atlas::new(
+            device,
+            st,
+            max_dim,
+            wgpu::TextureFormat::R8Unorm,
+            START_ROWS,
+        );
+        let color = Atlas::new(
+            device,
+            st,
+            max_dim,
+            wgpu::TextureFormat::Rgba8Unorm,
+            START_COLOR_ROWS,
+        );
+        let cell = fonts::Cell {
+            slot: mono.slot,
+            cw: st.cw * st.dpr,
+            ch: st.ch * st.dpr,
+            px: st.px * st.dpr,
+            base: st.base * st.dpr,
+            dpr: st.dpr,
+        };
+        let fonts = Fonts::new(gohu, st.face.as_deref(), &cell)?;
+        Ok(Glyphs {
+            mono,
+            color,
+            fonts,
+            cell,
+            generation,
+            kinds: HashMap::new(),
+            clusters: HashMap::new(),
+        })
+    }
+
+    /// Start a frame. Past MAX_CLUSTERS names (or MAX_KINDS kinds), every
+    /// cluster's slots are freed and the names start over: nothing points
+    /// at a slot between frames.
+    fn next_frame(&mut self) {
+        self.mono.slots.next_frame();
+        self.color.slots.next_frame();
+        if self.clusters.len() > MAX_CLUSTERS || self.kinds.len() > MAX_KINDS {
+            let cluster = |k: &Key| k.0 >= CLUSTER_BASE;
+            self.mono.slots.drop_where(cluster);
+            self.color.slots.drop_where(cluster);
+            self.clusters.clear();
+            self.kinds.clear();
+        }
+    }
+
+    /// t's shader index (with COLOR when it is in the colour atlas), drawn
+    /// the first time. None only when one frame needs more glyphs than the
+    /// largest atlas holds.
+    fn get(
+        &mut self,
+        t: Text<'_>,
+        attrs: u8,
+        wide: bool,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<u32> {
+        let emoji = fonts::is_emoji(t, wide);
+        // Emoji take no bold or italic, so their styles share an entry.
+        let attrs = if emoji { 0 } else { attrs };
+        let name = match t {
+            Text::Char(c) => c as u32,
+            Text::Cluster(s) => match self.clusters.get(s) {
+                Some(&n) => n,
+                None => {
+                    let n = CLUSTER_BASE + self.clusters.len() as u32;
+                    self.clusters.insert(s.into(), n);
+                    n
+                }
+            },
+        };
+        let key = (name, attrs | if wide { WIDE_KEY } else { 0 });
+        if let Some(&color) = self.kinds.get(&key) {
+            let a = if color {
+                &mut self.color
+            } else {
+                &mut self.mono
+            };
+            if let Some(e) = a.slots.touch(key) {
+                return Some(a.index(e) | if color { COLOR } else { 0 });
+            }
+        }
+        let ink = self.fonts.draw(t, attrs, wide, &self.cell);
+        let (color, texels) = match &ink {
+            Ink::Mono(v) => (false, v),
+            Ink::Color(v) => (true, v),
+        };
+        self.kinds.insert(key, color);
+        let a = if color {
+            &mut self.color
+        } else {
+            &mut self.mono
+        };
+        let (i, new) = a.slot_for(key, device, queue)?;
+        if new {
+            a.write(i, texels, queue);
+        }
+        Some(i | if color { COLOR } else { 0 })
     }
 }
 
@@ -480,8 +588,7 @@ fn build(
     s: &Style,
     size: (u32, u32),
     top: f32,
-    atlas: &mut Atlas,
-    fonts: &mut Fonts,
+    glyphs: &mut Glyphs,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     out: &mut Vec<Inst>,
@@ -493,7 +600,7 @@ fn build(
     let (sw, sh) = (size.0 as f32, size.1 as f32);
     let mut missed = 0;
     let (cw, ch) = (s.cw * d, s.ch * d);
-    let (slot_w, slot_h) = (atlas.slot.0 as f32, atlas.slot.1 as f32);
+    let (slot_w, slot_h) = (glyphs.mono.slot.0 as f32, glyphs.mono.slot.1 as f32);
     let line = d.round().max(1.0);
     let void = rgba(s.void);
     let selection = rgba(s.selection);
@@ -601,9 +708,20 @@ fn build(
                         continue;
                     }
                 }
-                // A cluster draws its base codepoint for now (the cell has it).
-                let ch_ = char::from_u32(c.cp).unwrap_or('\u{fffd}');
-                let Some(slot) = atlas.get(ch_, wide, fonts, device, queue) else {
+                // A cluster draws whole (shaped by CoreText); a cell
+                // without one draws its code point.
+                let text = match cluster {
+                    Some((_, s)) => Text::Cluster(s),
+                    None => Text::Char(char::from_u32(c.cp).unwrap_or('\u{fffd}')),
+                };
+                let mut attrs = 0;
+                if c.attrs & A_BOLD != 0 {
+                    attrs |= fonts::BOLD;
+                }
+                if c.attrs & A_ITALIC != 0 {
+                    attrs |= fonts::ITALIC;
+                }
+                let Some(slot) = glyphs.get(text, attrs, wide, device, queue) else {
                     missed += 1;
                     continue;
                 };
@@ -808,7 +926,9 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
         .find(|f| !f.is_srgb())
         .or(caps.formats.first().copied())
         .ok_or("the surface offers no formats")?;
-    let fonts = Fonts::new(&font)?;
+    // The bundled face must load; the faces themselves are made on the
+    // render thread (CoreText's may not cross threads).
+    ab_glyph::FontVec::try_from_vec(font.clone()).map_err(|e| format!("font: {e}"))?;
     let (fail, watch, life) = (Arc::clone(&sh), Arc::clone(&sh), Arc::clone(&sh));
     std::thread::Builder::new()
         .name("rsz-gpu".into())
@@ -829,7 +949,7 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
                     device,
                     queue,
                     format,
-                    fonts,
+                    &font,
                     &errors,
                     &mut inflight,
                 )
@@ -871,8 +991,9 @@ struct Pipe {
     sampler: wgpu::Sampler,
     ubuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
-    /// The bind group, and the atlas version it was made for.
-    bind: Option<(u64, wgpu::BindGroup)>,
+    /// The bind group, and the atlas versions (coverage, colour) it was
+    /// made for.
+    bind: Option<((u64, u64), wgpu::BindGroup)>,
 }
 
 impl Pipe {
@@ -925,6 +1046,16 @@ impl Pipe {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -983,7 +1114,7 @@ impl Pipe {
         view: &wgpu::TextureView,
         size: (u32, u32),
         page: [u8; 4],
-        a: &Atlas,
+        g: &Glyphs,
         insts: &[Inst],
         spans: &[Span],
     ) {
@@ -993,14 +1124,16 @@ impl Pipe {
             0,
             bytemuck::bytes_of(&Uni {
                 screen: [size.0 as f32, size.1 as f32],
-                slot: [a.slot.0 as f32, a.slot.1 as f32],
-                atlas: [(a.cols() * a.slot.0) as f32, (a.rows * a.slot.1) as f32],
-                cols: a.cols() as f32,
-                _p: 0.0,
+                slot: [g.mono.slot.0 as f32, g.mono.slot.1 as f32],
+                atlas: g.mono.size(),
+                catlas: g.color.size(),
+                cols: g.mono.cols() as f32,
+                _p: [0.0; 3],
             }),
         );
-        if self.bind.as_ref().is_none_or(|(v, _)| *v != a.version) {
-            let g = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let versions = (g.mono.version, g.color.version);
+        if self.bind.as_ref().is_none_or(|(v, _)| *v != versions) {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &self.bgl,
                 entries: &[
@@ -1010,15 +1143,19 @@ impl Pipe {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&a.view),
+                        resource: wgpu::BindingResource::TextureView(&g.mono.view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&g.color.view),
+                    },
                 ],
             });
-            self.bind = Some((a.version, g));
+            self.bind = Some((versions, bg));
         }
         if n > 0 {
             queue.write_buffer(&self.ibuf, 0, bytemuck::cast_slice(insts));
@@ -1071,7 +1208,7 @@ fn run(
     device: wgpu::Device,
     queue: wgpu::Queue,
     format: wgpu::TextureFormat,
-    mut fonts: Fonts,
+    gohu: &[u8],
     errors: &Errors,
     inflight: &mut Vec<crate::Report>,
 ) -> Result<(), String> {
@@ -1082,8 +1219,7 @@ fn run(
     let mut configured = (0u32, 0u32);
     let mut retry = Retry::default();
     let mut snaps = Snaps::default();
-    let mut atlas: Option<Atlas> = None;
-    let mut atlas_version = 0u64;
+    let mut glyphs: Option<Glyphs> = None;
     let mut insts: Vec<Inst> = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
     loop {
@@ -1177,7 +1313,9 @@ fn run(
             if st.closed || st.failed.is_some() {
                 return Ok(());
             }
-            let Some(style) = st.style else { continue };
+            let Some(style) = st.style.clone() else {
+                continue;
+            };
             snaps.take(&st);
             // A resize or move since the size and top above draws again
             // with the new ones.
@@ -1186,26 +1324,18 @@ fn run(
             (style, st.style_gen, st.since.take())
         };
         let t2 = Instant::now();
-        if atlas.as_ref().is_none_or(|a| a.generation != generation) {
-            atlas_version += 1;
-            atlas = Some(Atlas::new(
-                &device,
-                &style,
-                generation,
-                max_dim,
-                atlas_version,
-            ));
+        if glyphs.as_ref().is_none_or(|g| g.generation != generation) {
+            glyphs = Some(Glyphs::new(&device, &style, generation, max_dim, gohu)?);
         }
-        let a = atlas.as_mut().expect("atlas made above");
-        a.slots.next_frame();
+        let g = glyphs.as_mut().expect("glyphs made above");
+        g.next_frame();
         let missed = build(
-            &snaps, &style, size, top, a, &mut fonts, &device, &queue, &mut insts, &mut spans,
+            &snaps, &style, size, top, g, &device, &queue, &mut insts, &mut spans,
         );
-        atlas_version = a.version;
         let n = insts.len();
-        let glyphs = a.slots.len();
+        let glyph_count = g.mono.slots.len() + g.color.slots.len();
         let view = frame.texture.create_view(&Default::default());
-        pipe.draw(&device, &queue, &view, size, style.page, a, &insts, &spans);
+        pipe.draw(&device, &queue, &view, size, style.page, g, &insts, &spans);
         let suboptimal = frame.suboptimal;
         frame.present();
         check(errors)?;
@@ -1218,7 +1348,7 @@ fn run(
         if crate::tracing() {
             let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
             crate::trace(format_args!(
-                "{:.1} frame acquire={:.2} copy={:.2} build+present={:.2} report={:.2} insts={n} glyphs={glyphs} missed={missed} frames={frames} age={:.2}",
+                "{:.1} frame acquire={:.2} copy={:.2} build+present={:.2} report={:.2} insts={n} glyphs={glyph_count} missed={missed} frames={frames} age={:.2}",
                 crate::now_ms(),
                 ms(t0, t1),
                 ms(t1, t2),
@@ -1438,6 +1568,14 @@ mod tests {
             .ok()
         }
 
+        fn gohu() -> Vec<u8> {
+            std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../ui/view/fonts/GohuFontuni14NerdFontMono-Regular.ttf"
+            ))
+            .expect("bundled font")
+        }
+
         fn style(cw: f32, ch: f32, dpr: f32) -> Style {
             Style {
                 void: VOID,
@@ -1448,6 +1586,7 @@ mod tests {
                 ch,
                 base: (ch * 0.75).round(),
                 dpr,
+                face: None,
             }
         }
 
@@ -1521,24 +1660,17 @@ mod tests {
                 },
             );
             snaps.order.push(1);
-            let font = std::fs::read(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../ui/view/fonts/GohuFontuni14NerdFontMono-Regular.ttf"
-            ))
-            .expect("bundled font");
-            let mut fonts = Fonts::new(&font).unwrap();
             let format = wgpu::TextureFormat::Rgba8Unorm;
             let max_dim = device.limits().max_texture_dimension_2d;
-            let mut atlas = Atlas::new(&device, st, 1, max_dim, 1);
-            atlas.slots.next_frame();
+            let mut glyphs = Glyphs::new(&device, st, 1, max_dim, &gohu()).unwrap();
+            glyphs.next_frame();
             let (mut insts, mut spans) = (Vec::new(), Vec::new());
             let missed = build(
                 &snaps,
                 st,
                 (w, h),
                 0.0,
-                &mut atlas,
-                &mut fonts,
+                &mut glyphs,
                 &device,
                 &queue,
                 &mut insts,
@@ -1561,7 +1693,16 @@ mod tests {
             });
             let view = tex.create_view(&Default::default());
             let mut pipe = Pipe::new(&device, format);
-            pipe.draw(&device, &queue, &view, (w, h), PAGE, &atlas, &insts, &spans);
+            pipe.draw(
+                &device,
+                &queue,
+                &view,
+                (w, h),
+                PAGE,
+                &glyphs,
+                &insts,
+                &spans,
+            );
             let row = (4 * w).div_ceil(256) * 256;
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,

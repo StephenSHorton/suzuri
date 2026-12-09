@@ -24,8 +24,18 @@ objc2-app-kit = { version = "0.3", features = ["NSView", "NSResponder", "NSWindo
 # The painter's views are released on the main queue when the last
 # reference goes elsewhere.
 dispatch2 = "0.3"
+# The user's face, its bold and italic, fallback, clusters and colour
+# emoji: shaped and drawn by CoreText into a bitmap (the bundled Gohu stays
+# on ab_glyph).
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFDictionary", "CFAttributedString", "CFData", "CFNumber", "CFArray", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage", "CGAffineTransform"] }
+objc2-core-text = { version = "0.3", default-features = false, features = ["std", "CTFont", "CTFontTraits", "CTFontDescriptor", "CTFontManager", "CTLine", "CTRun", "CTStringAttributes", "objc2-core-graphics"] }
 
 [dev-dependencies]
 # Test frames come from rsz-term's own encoder, so the decoder can't drift
 # from the format.
 rsz-term = { path = "../term" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The headless proofs write PNGs when RSZ_GPU_PROOF names a directory.
+png = "0.18"
