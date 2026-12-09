@@ -141,7 +141,12 @@ pub fn now_ms() -> f64 {
 pub(crate) struct Shared {
     pub st: Mutex<State>,
     pub wake: Condvar,
+    /// Gpu::on_failed's callback (see there).
+    pub on_failed: Mutex<Option<FailedFn>>,
 }
+
+/// Called once if the painter gives up after it started.
+pub(crate) type FailedFn = Box<dyn Fn(String) + Send>;
 
 /// One window's painter. Cheap to clone; every clone is the same painter.
 #[derive(Clone)]
@@ -174,11 +179,14 @@ impl Gpu {
                 since: None,
             }),
             wake: Condvar::new(),
+            on_failed: Mutex::new(None),
         })
     }
 
     /// Put a painter under `webview` (a WKWebView) and make the webview see
     /// through. `font` is the bundled face's file (TTF/OTF). Main thread only.
+    /// All or nothing: on an error the painter's view is out of the window
+    /// again and the webview paints its background as before.
     ///
     /// # Safety
     /// `webview` must point to a live WKWebView in a window.
@@ -186,7 +194,12 @@ impl Gpu {
     pub unsafe fn attach(webview: *mut std::ffi::c_void, font: Vec<u8>) -> Result<Gpu, String> {
         let sh = Gpu::shared();
         let (view, target) = unsafe { mac::View::under(webview)? };
-        render::spawn(Arc::clone(&sh), target, font)?;
+        if let Err(e) = render::spawn(Arc::clone(&sh), target, font) {
+            view.remove();
+            return Err(e);
+        }
+        // Only now that the painter runs does the page go see-through.
+        view.see_through();
         Ok(Gpu {
             sh,
             view: Arc::new(view),
@@ -336,5 +349,44 @@ impl Gpu {
         report(done);
         #[cfg(target_os = "macos")]
         self.view.remove();
+    }
+}
+
+// App integration: geometry from the window, and the failure hook. Kept
+// apart from the painter's own methods above.
+impl Gpu {
+    /// The window was resized or moved to a screen with another backing
+    /// scale: take the surface's size and the page's top from the window
+    /// again (the page's last innerHeight stands until its next layout).
+    /// Main thread only; elsewhere it does nothing.
+    pub fn refresh_geometry(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some((size, top)) = self.view.geometry_again() {
+            let mut st = self.sh.st.lock();
+            if st.size != size || st.top != top {
+                st.size = size;
+                st.top = top;
+                st.dirty = true;
+                self.sh.wake.notify_one();
+            }
+        }
+    }
+
+    /// Call `f` (once, with the reason) if the painter gives up after it
+    /// started, so the app can hand painting back to the page.
+    ///
+    /// Stub: nothing calls it yet. The render thread must call
+    /// [`painter_failed`] wherever it stops for good.
+    pub fn on_failed(&self, f: impl Fn(String) + Send + 'static) {
+        *self.sh.on_failed.lock() = Some(Box::new(f));
+    }
+}
+
+/// The painter stopped for good: tell the app (Gpu::on_failed), once.
+#[allow(dead_code)]
+pub(crate) fn painter_failed(sh: &Shared, reason: String) {
+    let f = sh.on_failed.lock().take();
+    if let Some(f) = f {
+        f(reason);
     }
 }
