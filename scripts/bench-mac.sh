@@ -17,6 +17,7 @@
 # never touched. Its panes are kept shells (card hearth#913), each in its own
 # `suzuri --keeper-host` process, counted in the CPU and memory figures;
 # RSZ_KEEPER=0 runs them in the app instead, for the comparison.
+# RSZ_RAIN=1 turns Settings › Look › Rain on in that config.
 set -eu
 APP=${1:?rsz or suzuri}
 SAMPLES=${2:-300}
@@ -45,11 +46,14 @@ case "$APP" in
 rsz)
   H="$OUT/home"
   mkdir -p "$H/config"
+  if [ "${RSZ_RAIN:-0}" = 1 ]; then
+    printf '{"shell_ambient": "rain"}\n' > "$H/config/config.json"
+  fi
   KEEPER=${RSZ_KEEPER:-1}
   # Sockets are capped at 104 bytes, so the kept shells' folder is short.
   KDIR="/tmp/rszb-$$"
   rm -rf "$KDIR"
-  echo "rsz: kept shells $([ "$KEEPER" = 0 ] && echo off || echo on), config $H/config"
+  echo "rsz: kept shells $([ "$KEEPER" = 0 ] && echo off || echo on), rain $([ "${RSZ_RAIN:-0}" = 1 ] && echo on || echo off), config $H/config"
   HOME="$H" LOCALAPPDATA="$H/config" RSZ_CONFIG_DIR="$H/config" RSZ_KEEPER_DIR="$KDIR" RSZ_KEEPER="$KEEPER" \
     RSZ_BENCH_OUT="$OUT/inapp.json" RSZ_TRACE=1 RSZ_PANES=8 RSZ_CMD="$WRAP" "$R/target/release/suzuri" > "$OUT/app.log" 2>&1 &
   PID=$!
