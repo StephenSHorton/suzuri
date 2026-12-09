@@ -105,7 +105,7 @@ export function mount(el, host, opts = {}) {
   const win = doc.defaultView || globalThis
   const isMac = opts.isMac ?? (win.navigator?.platform || "").startsWith("Mac")
   const [padX, padY] = opts.padding || [6, 4]
-  const external = opts.paint === "external"
+  let external = opts.paint === "external"
   const reportFocus = opts.reportFocus ?? true
   const caret = opts.caret || null
   // Whether the host has a terminal behind the view yet (opts.ready); until
@@ -171,7 +171,7 @@ export function mount(el, host, opts = {}) {
   const preeditHome = caret ? doc.body : body
   if (!caret) body.append(preedit)
 
-  const screen = opts.screen
+  let screen = opts.screen
     ? opts.screen(canvas)
     : external ? new Measure(doc, DEFAULT_STYLE) : new Screen(canvas, win.devicePixelRatio || 1, DEFAULT_STYLE)
   const metrics = () => screen.cellMetrics()
@@ -625,6 +625,18 @@ export function mount(el, host, opts = {}) {
       if (!alive) return
       if (!external) throw new Error(`painted: only for a view whose host paints (paint: "external")`)
       paintedOutside(h)
+    },
+
+    // The host stops painting (paint: "external") and the view paints its
+    // own frames from now on, on a Screen from makeScreen(canvas) (default:
+    // the view's own). The canvas must not have been transferred. The
+    // host then sends a full frame (feed).
+    paintHere(makeScreen) {
+      if (!alive || !external) return
+      const st = screen.style
+      screen = makeScreen ? makeScreen(canvas) : new Screen(canvas, win.devicePixelRatio || 1, st || DEFAULT_STYLE)
+      external = false
+      css = null
     },
 
     unmount() {
