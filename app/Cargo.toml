@@ -10,6 +10,11 @@ description = "suzuri: a Rust + Tauri terminal"
 name = "suzuri"
 path = "src/main.rs"
 
+[features]
+# Native pane painting with wgpu (macOS; app/src/gpu.rs). Off by default:
+# build with `--features gpu-paint`, then run with RSZ_PAINT=gpu.
+gpu-paint = ["dep:rsz-gpu"]
+
 [build-dependencies]
 tauri-build = { workspace = true }
 
@@ -19,8 +24,9 @@ rsz-keeper = { path = "../crates/keeper" }
 rsz-keeper-host = { path = "../crates/keeper-host" }
 rsz-caffeine = { path = "../crates/caffeine", features = ["serde"] }
 rsz-settings = { path = "../crates/settings" }
-# RSZ_PAINT=gpu: native pane painting (macOS; off by default). gpu.rs.
-rsz-gpu = { path = "../crates/gpu" }
+# RSZ_PAINT=gpu: native pane painting (macOS), only with the gpu-paint
+# feature, so a default build links no wgpu. gpu.rs.
+rsz-gpu = { path = "../crates/gpu", optional = true }
 tauri = { workspace = true, features = ["macos-private-api"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
