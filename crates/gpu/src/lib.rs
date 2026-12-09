@@ -34,6 +34,8 @@
 //! macOS only for now; elsewhere [`Gpu::attach`] says so and the app keeps
 //! painting in the page. The decoder ([`grid`]) builds everywhere.
 
+#[cfg(any(target_os = "macos", test))]
+mod boxdraw;
 pub mod grid;
 #[cfg(target_os = "macos")]
 mod mac;

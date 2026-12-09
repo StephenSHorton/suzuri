@@ -2,6 +2,7 @@
 //! every placed pane from its grid in one pass (one instanced draw per pane,
 //! clipped to it), presents, then reports the frames it showed.
 
+use crate::boxdraw;
 use crate::grid::Grid;
 use crate::grid::{A_HIDDEN, A_SELECTED, A_STRIKE, A_UNDERLINE, DEFAULT_BG};
 use crate::mac::Target;
@@ -20,6 +21,9 @@ const START_ROWS: u32 = 64;
 /// The glyph index of a solid fill; atlas indices stay below it.
 const SOLID: u32 = 0xffff;
 const WIDE: u32 = 1 << 30;
+/// Bit 29 marks a shade (░▒▓): a solid fill inked as a checkerboard of
+/// squares the low 16 bits wide, from the instance's top left.
+const SHADE: u32 = 1 << 29;
 const MAX_INSTANCES: u64 = 400_000;
 
 #[repr(C)]
@@ -455,6 +459,18 @@ impl Snaps {
     }
 }
 
+/// The device-pixel edge before cell i of a row or column starting at o
+/// with cells step wide: rounded per edge, so cells tile with no gap or
+/// overlap.
+fn edge(o: f32, i: usize, step: f32) -> f32 {
+    (o + i as f32 * step).round()
+}
+
+/// A snapped (whole) device-pixel coordinate as an integer.
+fn whole(v: f32) -> i32 {
+    v as i32
+}
+
 /// Build every placed pane's instances for a surface of `size` with the
 /// page's top at `top`. A glyph the atlas cannot hold is left out; the rest
 /// of the frame still draws. Returns how many were left out.
@@ -481,6 +497,8 @@ fn build(
     let line = d.round().max(1.0);
     let void = rgba(s.void);
     let selection = rgba(s.selection);
+    let weights = boxdraw::Weights::new(s.cw, s.ch, d);
+    let mut pieces = Vec::new();
     for id in &snaps.order {
         let p = &snaps.by_id[id];
         let pl = p.place;
@@ -507,12 +525,18 @@ fn build(
             color: void,
         });
         let (ox, oy) = ((pl.cells[0] * d).round(), (pl.cells[1] * d + top).round());
+        // Cell edges in whole device pixels, each worked out on its own,
+        // so neighbours share an edge exactly (widths differ by at most a
+        // pixel when cw is fractional) and nothing blends at a seam.
+        let ex = |i: usize| edge(ox, i, cw);
+        let ey = |i: usize| edge(oy, i, ch);
         let g = &p.grid;
         for y in 0..g.rows {
-            let ty = oy + y as f32 * ch;
-            if ty >= y1 || ty + ch <= y0 {
+            let (ty, by) = (ey(y as usize), ey(y as usize + 1));
+            if ty >= y1 || by <= y0 {
                 continue;
             }
+            let rh = by - ty;
             let row = g.row(y);
             // Backgrounds and the selection, as runs.
             let mut x = 0usize;
@@ -525,11 +549,11 @@ fn build(
                 {
                     e += 1;
                 }
-                let (rx, rw) = (ox + x as f32 * cw, (e - x) as f32 * cw);
+                let (rx, rw) = (ex(x), ex(e) - ex(x));
                 if c.bg != DEFAULT_BG {
                     out.push(Inst {
                         pos: [rx, ty],
-                        size: [rw, ch],
+                        size: [rw, rh],
                         glyph: SOLID,
                         color: rgb(c.bg),
                     });
@@ -537,7 +561,7 @@ fn build(
                 if c.attrs & A_SELECTED != 0 {
                     out.push(Inst {
                         pos: [rx, ty],
-                        size: [rw, ch],
+                        size: [rw, rh],
                         glyph: SOLID,
                         color: selection,
                     });
@@ -549,17 +573,43 @@ fn build(
                 if c.attrs & A_HIDDEN != 0 || c.cp == 0 || c.cp == b' ' as u32 {
                     continue;
                 }
+                let cluster = g.cluster(x as u16, y);
+                let wide = row.get(x + 1).is_some_and(|n| n.cp == 0)
+                    || cluster.is_some_and(|(w, _)| w == 2);
+                // Box drawing, blocks and wedges: drawn into the cell, as
+                // the page does (a cluster or a wide cell goes to the font).
+                if !wide && cluster.is_none() && boxdraw::maybe(c.cp) {
+                    let cell = boxdraw::Cell {
+                        x: whole(ex(x)),
+                        y: whole(ty),
+                        w: whole(ex(x + 1) - ex(x)),
+                        h: whole(rh),
+                    };
+                    pieces.clear();
+                    if boxdraw::draw(c.cp, cell, &weights, &mut pieces) {
+                        let color = rgb(c.fg);
+                        out.extend(pieces.iter().map(|p| Inst {
+                            pos: [p.x as f32, p.y as f32],
+                            size: [p.w as f32, p.h as f32],
+                            glyph: if p.step == 0 {
+                                SOLID
+                            } else {
+                                SHADE | p.step as u32
+                            },
+                            color,
+                        }));
+                        continue;
+                    }
+                }
                 // A cluster draws its base codepoint for now (the cell has it).
                 let ch_ = char::from_u32(c.cp).unwrap_or('\u{fffd}');
-                let wide = row.get(x + 1).is_some_and(|n| n.cp == 0)
-                    || g.cluster(x as u16, y).is_some_and(|(w, _)| w == 2);
                 let Some(slot) = atlas.get(ch_, wide, fonts, device, queue) else {
                     missed += 1;
                     continue;
                 };
                 let span = if wide { 2.0 } else { 1.0 };
                 out.push(Inst {
-                    pos: [ox + x as f32 * cw, ty],
+                    pos: [ex(x), ty],
                     size: [slot_w * span, slot_h],
                     glyph: slot | if wide { WIDE } else { 0 },
                     color: rgb(c.fg),
@@ -570,13 +620,13 @@ fn build(
                     continue;
                 }
                 let ly = if c.attrs & A_UNDERLINE != 0 {
-                    ty + ch - 2.0 * d
+                    by - (2.0 * d).round()
                 } else {
-                    ty + (ch / 2.0).floor()
+                    ty + (rh / 2.0).floor()
                 };
                 out.push(Inst {
-                    pos: [ox + x as f32 * cw, ly],
-                    size: [cw, line],
+                    pos: [ex(x), ly],
+                    size: [ex(x + 1) - ex(x), line],
                     glyph: SOLID,
                     color: rgb(c.fg),
                 });
@@ -813,6 +863,207 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
     Ok(())
 }
 
+/// The pipeline and its buffers: draws one frame's instances into any
+/// texture view (the surface's drawable, or an offscreen texture in tests).
+struct Pipe {
+    pipe: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    ubuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    /// The bind group, and the atlas version it was made for.
+    bind: Option<(u64, wgpu::BindGroup)>,
+}
+
+impl Pipe {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Pipe {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rsz-gpu"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: std::mem::size_of::<Uni>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: MAX_INSTANCES * std::mem::size_of::<Inst>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rsz-gpu"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Inst>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Uint32, 3 => Uint32],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        Pipe {
+            pipe,
+            bgl,
+            sampler,
+            ubuf,
+            ibuf,
+            bind: None,
+        }
+    }
+
+    /// Clear view to page, then draw each span's instances clipped to it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        size: (u32, u32),
+        page: [u8; 4],
+        a: &Atlas,
+        insts: &[Inst],
+        spans: &[Span],
+    ) {
+        let n = insts.len();
+        queue.write_buffer(
+            &self.ubuf,
+            0,
+            bytemuck::bytes_of(&Uni {
+                screen: [size.0 as f32, size.1 as f32],
+                slot: [a.slot.0 as f32, a.slot.1 as f32],
+                atlas: [(a.cols() * a.slot.0) as f32, (a.rows * a.slot.1) as f32],
+                cols: a.cols() as f32,
+                _p: 0.0,
+            }),
+        );
+        if self.bind.as_ref().is_none_or(|(v, _)| *v != a.version) {
+            let g = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.ubuf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&a.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            self.bind = Some((a.version, g));
+        }
+        if n > 0 {
+            queue.write_buffer(&self.ibuf, 0, bytemuck::cast_slice(insts));
+        }
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let c = |v: u8| v as f64 / 255.0;
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: c(page[0]),
+                            g: c(page[1]),
+                            b: c(page[2]),
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&self.pipe);
+            rp.set_bind_group(0, self.bind.as_ref().map(|(_, g)| g), &[]);
+            rp.set_vertex_buffer(0, self.ibuf.slice(..));
+            for s in spans {
+                let (x, y, w, h) = s.clip;
+                let w = w.min(size.0.saturating_sub(x));
+                let h = h.min(size.1.saturating_sub(y));
+                if w == 0 || h == 0 || s.range.is_empty() {
+                    continue;
+                }
+                rp.set_scissor_rect(x, y, w, h);
+                rp.draw(0..6, s.range.clone());
+            }
+        }
+        queue.submit(Some(enc.finish()));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     sh: &Shared,
@@ -824,88 +1075,7 @@ fn run(
     errors: &Errors,
     inflight: &mut Vec<crate::Report>,
 ) -> Result<(), String> {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("rsz-gpu"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
-    });
-    let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: std::mem::size_of::<Uni>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: MAX_INSTANCES * std::mem::size_of::<Inst>() as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        mag_filter: wgpu::FilterMode::Nearest,
-        min_filter: wgpu::FilterMode::Nearest,
-        ..Default::default()
-    });
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: None,
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    });
-    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[&bgl],
-        push_constant_ranges: &[],
-    });
-    let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("rsz-gpu"),
-        layout: Some(&pl),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs"),
-            compilation_options: Default::default(),
-            buffers: &[wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Inst>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Uint32, 3 => Uint32],
-            }],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
-        }),
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview: None,
-        cache: None,
-    });
+    let mut pipe = Pipe::new(&device, format);
 
     check(errors)?;
     let max_dim = device.limits().max_texture_dimension_2d;
@@ -914,7 +1084,6 @@ fn run(
     let mut snaps = Snaps::default();
     let mut atlas: Option<Atlas> = None;
     let mut atlas_version = 0u64;
-    let mut bind: Option<(u64, wgpu::BindGroup)> = None;
     let mut insts: Vec<Inst> = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
     loop {
@@ -1034,82 +1203,9 @@ fn run(
         );
         atlas_version = a.version;
         let n = insts.len();
-        queue.write_buffer(
-            &ubuf,
-            0,
-            bytemuck::bytes_of(&Uni {
-                screen: [size.0 as f32, size.1 as f32],
-                slot: [a.slot.0 as f32, a.slot.1 as f32],
-                atlas: [(a.cols() * a.slot.0) as f32, (a.rows * a.slot.1) as f32],
-                cols: a.cols() as f32,
-                _p: 0.0,
-            }),
-        );
-        if bind.as_ref().is_none_or(|(v, _)| *v != a.version) {
-            let g = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: ubuf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&a.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                ],
-            });
-            bind = Some((a.version, g));
-        }
         let glyphs = a.slots.len();
-        if n > 0 {
-            queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(&insts[..n]));
-        }
         let view = frame.texture.create_view(&Default::default());
-        let mut enc = device.create_command_encoder(&Default::default());
-        {
-            let c = |v: u8| v as f64 / 255.0;
-            let page = style.page;
-            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: c(page[0]),
-                            g: c(page[1]),
-                            b: c(page[2]),
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            rp.set_pipeline(&pipe);
-            rp.set_bind_group(0, bind.as_ref().map(|(_, g)| g), &[]);
-            rp.set_vertex_buffer(0, ibuf.slice(..));
-            for s in &spans {
-                let (x, y, w, h) = s.clip;
-                let w = w.min(size.0.saturating_sub(x));
-                let h = h.min(size.1.saturating_sub(y));
-                if w == 0 || h == 0 || s.range.is_empty() {
-                    continue;
-                }
-                rp.set_scissor_rect(x, y, w, h);
-                rp.draw(0..6, s.range.clone());
-            }
-        }
-        queue.submit(Some(enc.finish()));
+        pipe.draw(&device, &queue, &view, size, style.page, a, &insts, &spans);
         let suboptimal = frame.suboptimal;
         frame.present();
         check(errors)?;
@@ -1306,5 +1402,279 @@ mod tests {
             Retry::default().failed(Acquire::OutOfMemory),
             Next::Fail(_)
         ));
+    }
+
+    // Headless pixel tests: the real build() and Pipe::draw into an
+    // offscreen texture, read back. Metal needs no window; with no adapter
+    // (a CI box without a GPU) they skip.
+    mod pixels {
+        use super::*;
+        use rsz_term::frame as f;
+
+        const VOID: [u8; 4] = [0x55, 0x10, 0x10, 255];
+        const PAGE: [u8; 4] = [0x99, 0x10, 0x10, 255];
+        /// Inks have red F0, cell backgrounds red 20: a pixel's red says
+        /// which it is; anything else is a seam (void, page) or a blend.
+        const FG_R: u32 = 0xF0;
+        const BG_R: u32 = 0x20;
+
+        fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::METAL,
+                ..Default::default()
+            });
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                }))
+                .ok()?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("rsz-gpu test"),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+            .ok()
+        }
+
+        fn style(cw: f32, ch: f32, dpr: f32) -> Style {
+            Style {
+                void: VOID,
+                page: PAGE,
+                selection: [0, 0, 255, 80],
+                px: 14.0,
+                cw,
+                ch,
+                base: (ch * 0.75).round(),
+                dpr,
+            }
+        }
+
+        fn grid(rows: &[Vec<f::CellOut>]) -> Grid {
+            let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0) as u16;
+            let mut b = Vec::new();
+            f::encode_header(
+                &mut b,
+                &f::FrameHeader {
+                    full: true,
+                    cols,
+                    rows: rows.len() as u16,
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_shape: 0,
+                    modes: 0,
+                    display_offset: 0,
+                    history: 0,
+                    seq: 1,
+                    nrows: rows.len() as u16,
+                },
+            );
+            for (y, r) in rows.iter().enumerate() {
+                f::encode_row(&mut b, y as u16, 0, r);
+            }
+            f::finish_clusters(&mut b, 0, 0, &[]);
+            let mut g = Grid::default();
+            g.apply(&b).expect("test frame");
+            g
+        }
+
+        fn ink(c: char, x: usize, y: usize, bg: bool) -> f::CellOut {
+            let v = |i: usize| ((i * 37) % 200) as u32 + 20;
+            f::CellOut {
+                cp: c as u32,
+                fg: (FG_R << 16) | (v(x) << 8) | v(y + 3),
+                bg: if bg {
+                    (BG_R << 16) | (v(x + 5) << 8) | v(y + 1)
+                } else {
+                    f::DEFAULT_BG
+                },
+                attrs: 0,
+            }
+        }
+
+        /// Draw rows at cells (css) with the style; the pixels (RGBA rows)
+        /// and the size, or None with no GPU.
+        fn render(
+            st: &Style,
+            cells: [f32; 2],
+            rows: &[Vec<f::CellOut>],
+        ) -> Option<(Vec<u8>, u32, u32)> {
+            let Some((device, queue)) = gpu() else {
+                eprintln!("no GPU adapter: skipping the pixel test");
+                return None;
+            };
+            let g = grid(rows);
+            let w = ((cells[0] + g.cols as f32 * st.cw) * st.dpr).ceil() as u32 + 8;
+            let h = ((cells[1] + g.rows as f32 * st.ch) * st.dpr).ceil() as u32 + 8;
+            let mut snaps = Snaps::default();
+            snaps.by_id.insert(
+                1,
+                Snap {
+                    place: Place {
+                        id: 1,
+                        fill: [0.0, 0.0, w as f32 / st.dpr, h as f32 / st.dpr],
+                        cells,
+                    },
+                    ticket: 1,
+                    grid: g,
+                },
+            );
+            snaps.order.push(1);
+            let font = std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../ui/view/fonts/GohuFontuni14NerdFontMono-Regular.ttf"
+            ))
+            .expect("bundled font");
+            let mut fonts = Fonts::new(&font).unwrap();
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let max_dim = device.limits().max_texture_dimension_2d;
+            let mut atlas = Atlas::new(&device, st, 1, max_dim, 1);
+            atlas.slots.next_frame();
+            let (mut insts, mut spans) = (Vec::new(), Vec::new());
+            let missed = build(
+                &snaps,
+                st,
+                (w, h),
+                0.0,
+                &mut atlas,
+                &mut fonts,
+                &device,
+                &queue,
+                &mut insts,
+                &mut spans,
+            );
+            assert_eq!(missed, 0);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            let mut pipe = Pipe::new(&device, format);
+            pipe.draw(&device, &queue, &view, (w, h), PAGE, &atlas, &insts, &spans);
+            let row = (4 * w).div_ceil(256) * 256;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (row * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(enc.finish()));
+            buf.slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("poll");
+            let data = buf.slice(..).get_mapped_range();
+            let mut px = Vec::with_capacity((4 * w * h) as usize);
+            for y in 0..h {
+                let s = (y * row) as usize;
+                px.extend_from_slice(&data[s..s + 4 * w as usize]);
+            }
+            Some((px, w, h))
+        }
+
+        fn red(px: &[u8], w: u32, x: u32, y: u32) -> u32 {
+            px[((y * w + x) * 4) as usize] as u32
+        }
+
+        #[test]
+        fn cells_join_without_seams() {
+            let st = style(7.3, 15.3, 2.0);
+            let cells = [3.0, 2.0];
+            let cols = 20;
+            let mut rows: Vec<Vec<f::CellOut>> = (0..4)
+                .map(|y| (0..cols).map(|x| ink('▀', x, y, true)).collect())
+                .collect();
+            rows.push((0..cols).map(|x| ink('█', x, 4, false)).collect());
+            rows.push((0..cols).map(|x| ink('─', x, 5, true)).collect());
+            let Some((px, w, _)) = render(&st, cells, &rows) else {
+                return;
+            };
+            let d = st.dpr;
+            let (cw, ch) = (st.cw * d, st.ch * d);
+            let (ox, oy) = ((cells[0] * d).round(), (cells[1] * d).round());
+            let edge_x = |i: usize| (ox + i as f32 * cw).round() as u32;
+            let edge_y = |i: usize| (oy + i as f32 * ch).round() as u32;
+            let (x0, x1) = (edge_x(0), edge_x(cols));
+            let mut bad = Vec::new();
+            for y in 0..4 {
+                let (t, b) = (edge_y(y), edge_y(y + 1));
+                let mid = t + (b - t) / 2;
+                for py in t..b {
+                    let want = if py < mid { FG_R } else { BG_R };
+                    for x in x0..x1 {
+                        let r = red(&px, w, x, py);
+                        if r != want {
+                            bad.push(format!("▀ row {y}: ({x},{py}) red {r:#x} want {want:#x}"));
+                        }
+                    }
+                }
+            }
+            for py in edge_y(4)..edge_y(5) {
+                for x in x0..x1 {
+                    let r = red(&px, w, x, py);
+                    if r != FG_R {
+                        bad.push(format!("█ row: ({x},{py}) red {r:#x}"));
+                    }
+                }
+            }
+            // ─: some pixel row is ink the whole width, and nothing is
+            // void, page or a blend.
+            let (t, b) = (edge_y(5), edge_y(6));
+            let mut solid = false;
+            for py in t..b {
+                let rs: Vec<u32> = (x0..x1).map(|x| red(&px, w, x, py)).collect();
+                solid |= rs.iter().all(|&r| r == FG_R);
+                for (i, r) in rs.iter().enumerate() {
+                    if *r != FG_R && *r != BG_R {
+                        bad.push(format!("─ row: ({},{py}) red {r:#x}", x0 + i as u32));
+                    }
+                }
+            }
+            if !solid {
+                bad.push("─ row: no pixel row is ink edge to edge".into());
+            }
+            let count = |k: &str| bad.iter().filter(|b| b.starts_with(k)).count();
+            assert!(
+                bad.is_empty(),
+                "{} bad pixels (▀ {}, █ {}, ─ {}), first: {:#?}",
+                bad.len(),
+                count("▀"),
+                count("█"),
+                count("─"),
+                &bad[..bad.len().min(12)]
+            );
+        }
     }
 }
