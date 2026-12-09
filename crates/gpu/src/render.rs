@@ -725,11 +725,13 @@ fn build(
                     missed += 1;
                     continue;
                 };
-                let span = if wide { 2.0 } else { 1.0 };
+                // Always the pair: a narrow glyph's overhang (an italic's
+                // top, a second strike) draws on over the next cell, as on
+                // the page.
                 out.push(Inst {
                     pos: [ex(x), ty],
-                    size: [slot_w * span, slot_h],
-                    glyph: slot | if wide { WIDE } else { 0 },
+                    size: [slot_w * 2.0, slot_h],
+                    glyph: slot | WIDE,
                     color: rgb(c.fg),
                 });
             }
@@ -1590,7 +1592,10 @@ mod tests {
             }
         }
 
-        fn grid(rows: &[Vec<f::CellOut>]) -> Grid {
+        /// A cluster: row, column, width and code points.
+        type Cluster = (u16, u16, u8, Vec<u32>);
+
+        fn grid(rows: &[Vec<f::CellOut>], clusters: &[Cluster]) -> Grid {
             let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0) as u16;
             let mut b = Vec::new();
             f::encode_header(
@@ -1612,7 +1617,11 @@ mod tests {
             for (y, r) in rows.iter().enumerate() {
                 f::encode_row(&mut b, y as u16, 0, r);
             }
-            f::finish_clusters(&mut b, 0, 0, &[]);
+            let mut table = Vec::new();
+            for (y, col, w, cps) in clusters {
+                f::encode_cluster(&mut table, *y, *col, *w, cps);
+            }
+            f::finish_clusters(&mut b, 0, clusters.len() as u16, &table);
             let mut g = Grid::default();
             g.apply(&b).expect("test frame");
             g
@@ -1639,11 +1648,20 @@ mod tests {
             cells: [f32; 2],
             rows: &[Vec<f::CellOut>],
         ) -> Option<(Vec<u8>, u32, u32)> {
+            render_with(st, cells, rows, &[])
+        }
+
+        fn render_with(
+            st: &Style,
+            cells: [f32; 2],
+            rows: &[Vec<f::CellOut>],
+            clusters: &[Cluster],
+        ) -> Option<(Vec<u8>, u32, u32)> {
             let Some((device, queue)) = gpu() else {
                 eprintln!("no GPU adapter: skipping the pixel test");
                 return None;
             };
-            let g = grid(rows);
+            let g = grid(rows, clusters);
             let w = ((cells[0] + g.cols as f32 * st.cw) * st.dpr).ceil() as u32 + 8;
             let h = ((cells[1] + g.rows as f32 * st.ch) * st.dpr).ceil() as u32 + 8;
             let mut snaps = Snaps::default();
@@ -1816,6 +1834,280 @@ mod tests {
                 count("─"),
                 &bad[..bad.len().min(12)]
             );
+        }
+
+        // Visual proofs: the sample sheet in each face. With RSZ_GPU_PROOF
+        // naming a directory, each sheet is also written there as a PNG.
+
+        const P_VOID: [u8; 4] = [0x1e, 0x1e, 0x24, 255];
+        const P_FG: u32 = 0xc8c8c8;
+
+        /// A row being built: its cells and its clusters.
+        struct Row {
+            y: u16,
+            cells: Vec<f::CellOut>,
+            clusters: Vec<Cluster>,
+        }
+
+        impl Row {
+            fn new(y: u16) -> Row {
+                Row {
+                    y,
+                    cells: Vec::new(),
+                    clusters: Vec::new(),
+                }
+            }
+
+            fn cell(cp: u32, attrs: u16) -> f::CellOut {
+                f::CellOut {
+                    cp,
+                    fg: P_FG,
+                    bg: f::DEFAULT_BG,
+                    attrs,
+                }
+            }
+
+            /// Narrow characters.
+            fn text(mut self, s: &str, attrs: u16) -> Row {
+                self.cells
+                    .extend(s.chars().map(|c| Row::cell(c as u32, attrs)));
+                self
+            }
+
+            /// Wide graphemes, a space after each: one code point is a wide
+            /// cell, more is a cluster.
+            fn wide(mut self, items: &[&str]) -> Row {
+                for g in items {
+                    let cps: Vec<u32> = g.chars().map(|c| c as u32).collect();
+                    let col = self.cells.len() as u16;
+                    if cps.len() > 1 {
+                        self.clusters.push((self.y, col, 2, cps.clone()));
+                    }
+                    self.cells.push(Row::cell(cps[0], 0));
+                    self.cells.push(Row::cell(0, 0));
+                    self.cells.push(Row::cell(' ' as u32, 0));
+                }
+                self
+            }
+
+            /// Where each wide item's first cell is.
+            fn wide_cols(start: usize, n: usize) -> Vec<usize> {
+                (0..n).map(|i| start + 3 * i).collect()
+            }
+        }
+
+        const EMOJI: &[&str] = &[
+            "😀",
+            "👍🏽",
+            "👨\u{200d}👩\u{200d}👧",
+            "🇯🇵",
+            "❤\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "🔥",
+            "✅",
+            "⚠\u{fe0f}",
+        ];
+        const SAMPLE: &str = "The quick brown fox 0123 {}[]<>=> fi";
+
+        /// The page's cell for a face at 14 px (frame.js measureCell with
+        /// Go's em ratios): cw, ch, base.
+        fn page_cell(face: Option<&str>) -> (f32, f32, f32) {
+            let px = 14.0f32;
+            let (cw, em) = match face {
+                None => {
+                    use ab_glyph::Font;
+                    let f = ab_glyph::FontVec::try_from_vec(gohu()).unwrap();
+                    let upem = f.units_per_em().unwrap();
+                    let adv = f.h_advance_unscaled(f.glyph_id('M')) * px / upem;
+                    (adv.round(), (0.9448, 0.2109))
+                }
+                Some("Menlo") => (8.0, (0.9282, 0.2358)),
+                Some("SF Mono") => (8.0, (0.9668, 0.2109)),
+                Some(_) => (8.0, (0.8325, 0.3003)),
+            };
+            let asc = (em.0 * px).round();
+            let desc = (em.1 * px).round();
+            let ch = px.max(asc + desc + 1.0);
+            (cw, ch, asc.min(ch - desc))
+        }
+
+        fn sheet_style(face: Option<&str>) -> Style {
+            let (cw, ch, base) = page_cell(face);
+            Style {
+                void: P_VOID,
+                page: P_VOID,
+                selection: [0, 0, 255, 80],
+                px: 14.0,
+                cw,
+                ch,
+                base,
+                dpr: 2.0,
+                face: face.map(Arc::from),
+            }
+        }
+
+        /// Rows of the sheet: plain, bold, italic, bold italic, CJK, box
+        /// drawing, emoji. The emoji row's index and its items' columns.
+        fn sheet(label: &str) -> (Vec<Row>, usize, Vec<usize>) {
+            use f::{A_BOLD as B, A_ITALIC as I};
+            let rows = vec![
+                Row::new(0).text(&format!("{label:<9} {SAMPLE}"), 0),
+                Row::new(1).text(&format!("{:<9} {SAMPLE}", "bold"), B),
+                Row::new(2).text(&format!("{:<9} {SAMPLE}", "italic"), I),
+                Row::new(3).text(&format!("{:<9} {SAMPLE}", "bold ital"), B | I),
+                Row::new(4)
+                    .text("CJK       ", 0)
+                    .wide(&["漢", "字", "か", "な", "한", "글"]),
+                Row::new(5).text("box       ┌─┬─┐ ╭─╮ ░▒▓█ ▀▄ ├─┼─┤ ╰─╯ ━┃╋", 0),
+                Row::new(6).text("emoji     ", 0).wide(EMOJI),
+            ];
+            (rows, 6, Row::wide_cols(10, EMOJI.len()))
+        }
+
+        fn proof_png(name: &str, px: &[u8], w: u32, h: u32) {
+            let Some(dir) = std::env::var_os("RSZ_GPU_PROOF") else {
+                return;
+            };
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).expect("proof dir");
+            let path = dir.join(format!("{name}.png"));
+            let file = std::fs::File::create(&path).expect("proof file");
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .and_then(|mut wr| wr.write_image_data(px))
+                .expect("png");
+            eprintln!("proof: {}", path.display());
+        }
+
+        /// The pixels of cells [x0, x1) of row y, as RGB.
+        fn cells_px(px: &[u8], w: u32, st: &Style, y: usize, x0: usize, x1: usize) -> Vec<[u8; 3]> {
+            let d = st.dpr;
+            let (cw, ch) = (st.cw * d, st.ch * d);
+            let ex = |i: usize| (i as f32 * cw).round() as u32;
+            let ey = |i: usize| (i as f32 * ch).round() as u32;
+            let mut out = Vec::new();
+            for py in ey(y)..ey(y + 1) {
+                for x in ex(x0)..ex(x1) {
+                    let i = ((py * w + x) * 4) as usize;
+                    out.push([px[i], px[i + 1], px[i + 2]]);
+                }
+            }
+            out
+        }
+
+        fn colourful(p: &[u8; 3]) -> bool {
+            let (mx, mn) = (p.iter().max().unwrap(), p.iter().min().unwrap());
+            mx - mn > 60
+        }
+
+        #[test]
+        fn proof_sheets_in_each_face() {
+            let faces: &[(Option<&str>, &str)] = &[
+                (None, "gohu"),
+                (Some("Menlo"), "menlo"),
+                (Some("SF Mono"), "sf-mono"),
+                (Some("Courier New"), "courier-new"),
+            ];
+            for (face, name) in faces {
+                let st = sheet_style(*face);
+                let (rows, emoji_row, emoji_cols) = sheet(name);
+                let clusters: Vec<Cluster> = rows.iter().flat_map(|r| r.clusters.clone()).collect();
+                let cells: Vec<Vec<f::CellOut>> = rows.into_iter().map(|r| r.cells).collect();
+                let Some((px, w, h)) = render_with(&st, [0.0, 0.0], &cells, &clusters) else {
+                    return;
+                };
+                proof_png(&format!("proof-{name}"), &px, w, h);
+                let text0 = 10;
+                let text1 = 10 + SAMPLE.chars().count();
+                let plain = cells_px(&px, w, &st, 0, text0, text1);
+                let bold = cells_px(&px, w, &st, 1, text0, text1);
+                let italic = cells_px(&px, w, &st, 2, text0, text1);
+                let lit = |v: &[[u8; 3]]| v.iter().filter(|p| p[0] > 0x80).count();
+                assert!(lit(&plain) > 100, "{name}: the sample has no ink");
+                assert_ne!(plain, italic, "{name}: italic is upright");
+                assert!(lit(&bold) > lit(&plain), "{name}: bold is not heavier");
+                // Text is grey: no colour anywhere off the emoji row.
+                for y in 0..emoji_row {
+                    let row = cells_px(&px, w, &st, y, 0, cells[y].len());
+                    let c = row.iter().filter(|p| colourful(p)).count();
+                    assert_eq!(c, 0, "{name}: row {y} has {c} colour pixels");
+                }
+                for (e, &col) in EMOJI.iter().zip(&emoji_cols) {
+                    let cell = cells_px(&px, w, &st, emoji_row, col, col + 2);
+                    let colour: Vec<&[u8; 3]> = cell.iter().filter(|p| colourful(p)).collect();
+                    // The family is mostly grey: ink, and some colour.
+                    let ink = cell
+                        .iter()
+                        .filter(|p| p.iter().zip(P_VOID).any(|(&a, b)| a.abs_diff(b) > 30))
+                        .count();
+                    assert!(ink > 150, "{name}: {e} has {ink} inked pixels");
+                    assert!(
+                        colour.len() > 10,
+                        "{name}: {e} has {} colour pixels",
+                        colour.len()
+                    );
+                    let mean = |i: usize| {
+                        colour.iter().map(|p| p[i] as u32).sum::<u32>() / colour.len() as u32
+                    };
+                    let (r, g, b) = (mean(0), mean(1), mean(2));
+                    match *e {
+                        // Red: the colour is right way round (not BGR).
+                        "❤\u{fe0f}" | "🔥" => {
+                            assert!(r > g + 40 && r > b + 40, "{name}: {e} mean {r},{g},{b}")
+                        }
+                        "✅" => assert!(g > r && g > b, "{name}: {e} mean {r},{g},{b}"),
+                        "🇯🇵" => {
+                            let white = cell.iter().filter(|p| p.iter().all(|&v| v > 220)).count();
+                            assert!(white > 40, "{name}: {e} has {white} white pixels");
+                            assert!(r > g + 40, "{name}: {e} mean {r},{g},{b}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_colour_atlas_grows_then_evicts() {
+            let Some((device, queue)) = gpu() else {
+                return;
+            };
+            let st = sheet_style(None);
+            // A small device limit: 8 pairs a row, 7 rows at most; the
+            // colour atlas starts with START_COLOR_ROWS of them.
+            let mut g = Glyphs::new(&device, &st, 1, 256, &gohu()).unwrap();
+            let cap = g.color.pairs * g.color.max_rows;
+            assert_eq!(g.color.rows, START_COLOR_ROWS);
+            let faces: Vec<String> = (0x1f600u32..0x1f650)
+                .map(|c| char::from_u32(c).unwrap().to_string())
+                .collect();
+            let draw = |g: &mut Glyphs, set: &[String]| {
+                g.next_frame();
+                set.iter()
+                    .map(|s| g.get(Text::Cluster(s), 0, true, &device, &queue))
+                    .collect::<Vec<_>>()
+            };
+            // More than it starts with: it grows, every one in colour.
+            let v0 = g.color.version;
+            let got = draw(&mut g, &faces[..40]);
+            assert!(got.iter().all(|i| i.is_some_and(|i| i & COLOR != 0)));
+            assert!(g.color.rows > START_COLOR_ROWS && g.color.version != v0);
+            // Another 40 next frame: past its most, so the first ones go.
+            let got = draw(&mut g, &faces[40..80]);
+            assert!(got.iter().all(|i| i.is_some()));
+            assert!(g.color.slots.len() as u32 <= cap);
+            // One frame needing more than it can ever hold misses some.
+            let many: Vec<String> = (0..cap as usize + 1)
+                .map(|i| faces[i % 80].clone() + "\u{fe0f}")
+                .collect();
+            let got = draw(&mut g, &many);
+            assert!(got.iter().any(|i| i.is_none()));
+            // Text never landed in the colour atlas.
+            g.next_frame();
+            let a = g.get(Text::Char('a'), 0, false, &device, &queue).unwrap();
+            assert_eq!(a & COLOR, 0);
         }
     }
 }

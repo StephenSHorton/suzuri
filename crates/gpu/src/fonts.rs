@@ -18,7 +18,7 @@
 use ab_glyph::{Font, FontVec, PxScale, point};
 use objc2_core_foundation::{
     CFAttributedString, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGAffineTransform,
-    CGFloat, CGPoint, CGRect, CGSize,
+    CGFloat,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
@@ -228,8 +228,9 @@ impl Fonts {
         self.gohu.glyph_id(c).0 != 0
     }
 
-    /// Draw t with attrs into a pair of slots: narrow into the left one,
-    /// wide across both.
+    /// Draw t with attrs into a pair of slots: narrow from the left one's
+    /// left edge (what overhangs its cell, as an italic's top does, goes on
+    /// into the right one, as the page's fillText does), wide across both.
     pub(crate) fn draw(&self, t: Text<'_>, attrs: u8, wide: bool, cell: &Cell) -> Ink {
         if is_emoji(t, wide) {
             let s = match t {
@@ -303,7 +304,7 @@ impl Fonts {
             let v = (v.clamp(0.0, 1.0) * 255.0) as u8;
             for dx in [0, strike] {
                 let cx = x as i32 + left + lean + dx;
-                if cx < 0 || cy < 0 || cx >= draw_w as i32 || cy >= sh as i32 {
+                if cx < 0 || cy < 0 || cx >= w as i32 || cy >= sh as i32 {
                     continue;
                 }
                 let p = &mut out[(cy as u32 * w + cx as u32) as usize];
@@ -349,15 +350,6 @@ impl Fonts {
         // Grey edges, not LCD-coloured ones: coverage stays r = g = b = a.
         CGContext::set_allows_font_smoothing(c, false);
         CGContext::set_should_smooth_fonts(c, false);
-        let draw_w = if wide {
-            2.0 * sw as CGFloat
-        } else {
-            sw as CGFloat
-        };
-        CGContext::clip_to_rect(
-            c,
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(draw_w, h as CGFloat)),
-        );
         CGContext::set_rgb_fill_color(c, 1.0, 1.0, 1.0, 1.0);
         let line = line(s, font);
         // CoreGraphics counts y up from the bottom.
