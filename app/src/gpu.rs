@@ -500,19 +500,20 @@ mod native {
             .ok_or_else(|| format!("the font {path} is not in the app's assets"))
     }
 
-    /// The end of a start: when the painter had failed already (its hook
-    /// ran in on_failed, moving it from `windows` to `failed`), take it out
-    /// of `failed` too, for the caller to release; the page is told the
-    /// start failed and never paints with it, so no gpu_released will come.
+    /// The end of a start: Err when the painter had failed already (its
+    /// hook ran in on_failed, moving it from `windows` to `failed`), with
+    /// it taken out of `failed` too for the caller to release; the page is
+    /// told the start failed and never paints with it, so no gpu_released
+    /// will come.
     pub(super) fn settle_start<V>(
         failed: &Mutex<HashMap<String, V>>,
         label: &str,
         failed_already: bool,
-    ) -> Option<V> {
+    ) -> Result<(), Option<V>> {
         if failed_already {
-            failed.lock().remove(label)
+            Err(failed.lock().remove(label))
         } else {
-            None
+            Ok(())
         }
     }
 
@@ -568,8 +569,10 @@ mod native {
         // it set up): painter_failed has run, here, and its gpu-failed may
         // come before the page listens. Not a start: the page keeps painting
         // on its canvases, and the frames stay its own.
-        if let Some(p) = settle_start(&painters.failed, &label, failed_already) {
-            p.release();
+        if let Err(p) = settle_start(&painters.failed, &label, failed_already) {
+            if let Some(p) = p {
+                p.release();
+            }
             return Err("the native painter failed as it started".into());
         }
         // The window: going away takes its painter with it; a resize or a
@@ -675,12 +678,14 @@ mod tests {
         use super::native::settle_start;
         let failed = Mutex::new(HashMap::from([("main".to_string(), "painter")]));
         // Not failed: started, and nothing taken.
-        assert_eq!(settle_start(&failed, "main", false), None);
+        assert_eq!(settle_start(&failed, "main", false), Ok(()));
         assert_eq!(failed.lock().len(), 1);
-        // Failed already (its hook moved it to `failed`): taken back out,
-        // for gpu_start to release it and answer Err.
-        assert_eq!(settle_start(&failed, "main", true), Some("painter"));
+        // Failed already (its hook moved it to `failed`): Err, and taken
+        // back out, for gpu_start to release it.
+        assert_eq!(settle_start(&failed, "main", true), Err(Some("painter")));
         assert!(failed.lock().is_empty());
+        // Failed already, wherever it went: still Err.
+        assert_eq!(settle_start(&failed, "main", true), Err(None));
     }
 
     #[test]
