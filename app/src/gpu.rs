@@ -2,9 +2,10 @@
 //! under a see-through page, instead of on the page's canvases (macOS; on
 //! by default, Settings › Look › Native painting turns it off, RSZ_PAINT
 //! overrides that, see [`mode`]). The page keeps its views in "external"
-//! paint mode, as with the paint worker: it measures cells, places the
-//! cursor and handles every key, pointer and IME event, while frames go to the painter here and
-//! never to the page. Once a frame is on screen the painter acks it to the
+//! paint mode, as with the paint worker: it measures cells, places its
+//! (unseen) cursor for the IME and handles every key, pointer and IME
+//! event, while frames go to the painter here and never to the page; the
+//! painter draws the cursor itself, blended with the cells as the page's is. Once a frame is on screen the painter acks it to the
 //! pane and sends the page a `painted` message with its header.
 //!
 //! The page reports its look (gpu_style), where each pane is (gpu_layout)
@@ -412,6 +413,11 @@ pub(crate) struct StyleIn {
     void: [u8; 4],
     page: [u8; 4],
     selection: [u8; 4],
+    /// The block cursor's blended fill and the cursor colour (the page's
+    /// --term-cursor-fill and --term-cursor, ui/app.js gpuStyle).
+    #[serde(rename = "cursorFill")]
+    cursor_fill: [u8; 4],
+    cursor: [u8; 4],
     px: f32,
     cw: f32,
     ch: f32,
@@ -433,6 +439,8 @@ pub(crate) fn gpu_style(webview: Webview, painters: State<'_, Painters>, style: 
             void: s.void,
             page: s.page,
             selection: s.selection,
+            cursor_fill: s.cursor_fill,
+            cursor: s.cursor,
             px: s.px,
             cw: s.cw,
             ch: s.ch,
@@ -451,6 +459,16 @@ pub(crate) struct PlaceIn {
     id: u32,
     fill: [f32; 4],
     cells: [f32; 2],
+    /// The pane's border box, corner radius and border width, and whether
+    /// it has the focus.
+    #[serde(default)]
+    frame: [f32; 4],
+    #[serde(default)]
+    radius: f32,
+    #[serde(default)]
+    border: f32,
+    #[serde(default)]
+    focused: bool,
 }
 
 /// Where every shown pane is. A sync command, so it runs on the main
@@ -470,6 +488,10 @@ pub(crate) fn gpu_layout(
                 id: p.id,
                 fill: p.fill,
                 cells: p.cells,
+                frame: p.frame,
+                radius: p.radius,
+                border: p.border,
+                focused: p.focused,
             })
             .collect();
         p.gpu.layout(&places, inner_height);
@@ -704,6 +726,28 @@ mod native {
 
 #[cfg(test)]
 mod tests {
+    /// The keys ui/app.js gpuStyle and gpuPanes send, as they send them.
+    #[test]
+    fn the_page_s_style_and_places_are_read_whole() {
+        let s: super::StyleIn = serde_json::from_str(
+            r#"{"void":[1,2,3,255],"page":[4,5,6,255],"selection":[7,8,9,80],
+                "cursorFill":[200,100,50,255],"cursor":[10,20,30,255],"px":14,
+                "cw":8,"ch":17,"base":13,"dpr":2,"face":"Menlo","bundled":false}"#,
+        )
+        .expect("style");
+        assert_eq!(s.cursor_fill, [200, 100, 50, 255]);
+        assert_eq!(s.cursor, [10, 20, 30, 255]);
+        let p: super::PlaceIn = serde_json::from_str(
+            r#"{"id":3,"fill":[1,2,3,4],"cells":[5,6],"frame":[0,1,10,20],
+                "radius":8,"border":1,"focused":true}"#,
+        )
+        .expect("place");
+        assert_eq!(
+            (p.frame, p.radius, p.border, p.focused),
+            ([0.0, 1.0, 10.0, 20.0], 8.0, 1.0, true)
+        );
+    }
+
     use super::*;
 
     #[test]

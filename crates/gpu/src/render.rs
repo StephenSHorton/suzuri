@@ -30,6 +30,14 @@ const SHADE: u32 = 1 << 29;
 /// Bit 28 marks a colour glyph: its index is in the colour atlas, and it is
 /// drawn as it is rather than tinted.
 const COLOR: u32 = 1 << 28;
+/// Bit 27 marks a pane corner (see shader.wgsl): page colour outside the
+/// pane's arc; the low 2 bits say which corner (1 right, 2 bottom), bits
+/// 2-15 the arc's inset in 16ths of a pixel.
+const CORNER: u32 = 1 << 27;
+/// The page cursor's opacity, in a focused pane and in another one
+/// (style.css .pane .cursor, .pane:not(.focused) .cursor).
+const CURSOR_ON: f32 = 0.85;
+const CURSOR_DIM: f32 = 0.35;
 const MAX_INSTANCES: u64 = 400_000;
 /// Clusters named at once before the names start over (see
 /// Glyphs::next_frame); a cluster's key is its name.
@@ -65,6 +73,29 @@ fn rgba(c: [u8; 4]) -> u32 {
 /// A frame colour (0xRRGGBB), opaque.
 fn rgb(v: u32) -> u32 {
     rgba([(v >> 16) as u8, (v >> 8) as u8, v as u8, 255])
+}
+
+/// What the page's cursor makes of colour c (packed RGBA): the block is
+/// fill at opacity k with mix-blend-mode: difference, so each channel
+/// shows (1 - k) c + k |fill - c|. Alpha is kept. The surface is not sRGB,
+/// so this is the page's own 8-bit arithmetic.
+fn difference(c: u32, fill: [u8; 4], k: f32) -> u32 {
+    let mut v = c.to_le_bytes();
+    for i in 0..3 {
+        let (c, f) = (v[i] as f32, fill[i] as f32);
+        v[i] = ((1.0 - k) * c + k * (f - c).abs())
+            .round()
+            .clamp(0.0, 255.0) as u8;
+    }
+    u32::from_le_bytes(v)
+}
+
+/// a with b washed over it at b's alpha, opaque (a selected cell's
+/// background as it shows).
+fn over(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    let k = b[3] as f32 / 255.0;
+    let mix = |x: u8, y: u8| ((1.0 - k) * x as f32 + k * y as f32).round() as u8;
+    [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]), 255]
 }
 
 /// What [`Slots::get`] found.
@@ -431,6 +462,7 @@ impl Glyphs {
         );
         let cell = fonts::Cell {
             slot: mono.slot,
+            pad: fonts::pad(mono.slot.0),
             cw: st.cw * st.dpr,
             ch: st.ch * st.dpr,
             px: st.px * st.dpr,
@@ -605,6 +637,7 @@ fn build(
     let void = rgba(s.void);
     let selection = rgba(s.selection);
     let weights = boxdraw::Weights::new(s.cw, s.ch, d);
+    let pad = glyphs.cell.pad as f32;
     let mut pieces = Vec::new();
     for id in &snaps.order {
         let p = &snaps.by_id[id];
@@ -638,6 +671,11 @@ fn build(
         let ex = |i: usize| edge(ox, i, cw);
         let ey = |i: usize| edge(oy, i, ch);
         let g = &p.grid;
+        let (cx, cy, shape) = g.cursor;
+        let shape = if cx < g.cols && cy < g.rows { shape } else { 0 };
+        // The cursor row's glyphs, lines and pieces, to draw again under a
+        // blended cursor.
+        let mut under = 0..0;
         for y in 0..g.rows {
             let (ty, by) = (ey(y as usize), ey(y as usize + 1));
             if ty >= y1 || by <= y0 {
@@ -676,6 +714,7 @@ fn build(
                 x = e;
             }
             // Glyphs, then underlines and strikes.
+            let inked = out.len();
             for (x, c) in row.iter().enumerate() {
                 if c.attrs & A_HIDDEN != 0 || c.cp == 0 {
                     continue;
@@ -689,12 +728,14 @@ fn build(
                 let wide = row.get(x + 1).is_some_and(|n| n.cp == 0)
                     || cluster.is_some_and(|(w, _)| w == 2);
                 // Box drawing, blocks and wedges: drawn into the cell, as
-                // the page does (a cluster or a wide cell goes to the font).
-                if !wide && cluster.is_none() && boxdraw::maybe(c.cp) {
+                // the page does, and across both cells of a wide one (a
+                // cluster goes to the font).
+                if cluster.is_none() && boxdraw::maybe(c.cp) {
+                    let span = if wide { 2 } else { 1 };
                     let cell = boxdraw::Cell {
                         x: whole(ex(x)),
                         y: whole(ty),
-                        w: whole(ex(x + 1) - ex(x)),
+                        w: whole(ex(x + span) - ex(x)),
                         h: whole(rh),
                     };
                     pieces.clear();
@@ -732,9 +773,11 @@ fn build(
                 };
                 // Always the pair: a narrow glyph's overhang (an italic's
                 // top, a second strike) draws on over the next cell, as on
-                // the page.
+                // the page. A narrow glyph sits pad pixels into its pair,
+                // so what reaches left of its cell (an italic j's tail)
+                // draws on over the cell before.
                 out.push(Inst {
-                    pos: [ex(x), ty],
+                    pos: [if wide { ex(x) } else { ex(x) - pad }, ty],
                     size: [slot_w * 2.0, slot_h],
                     glyph: slot | WIDE,
                     color: rgb(c.fg),
@@ -756,15 +799,126 @@ fn build(
                     color: rgb(c.fg),
                 });
             }
+            if y == cy {
+                under = inked..out.len();
+            }
             if out.len() as u64 >= MAX_INSTANCES {
                 break;
             }
         }
         out.truncate(MAX_INSTANCES as usize);
+        let k = if pl.focused { CURSOR_ON } else { CURSOR_DIM };
+        let (cx, cy) = (cx as usize, cy as usize);
+        let (cl, cr, ct, cb) = (ex(cx), ex(cx + 1), ey(cy), ey(cy + 1));
+        let room = |out: &Vec<Inst>, n: usize| out.len() + n <= MAX_INSTANCES as usize;
+        // A hollow cursor is a plain 1px frame in the cursor colour, inside
+        // the cell (the page's border, border-box).
+        if shape == 4 && room(out, 4) {
+            let [r, g_, b, a] = s.cursor;
+            let color = rgba([r, g_, b, (a as f32 * k).round() as u8]);
+            let (w, h) = (cr - cl, cb - ct);
+            for (x, y, w, h) in [
+                (cl, ct, w, line),
+                (cl, cb - line, w, line),
+                (cl, ct + line, line, h - 2.0 * line),
+                (cr - line, ct + line, line, h - 2.0 * line),
+            ] {
+                if w > 0.0 && h > 0.0 {
+                    out.push(Inst {
+                        pos: [x, y],
+                        size: [w, h],
+                        glyph: SOLID,
+                        color,
+                    });
+                }
+            }
+        }
         spans.push(Span {
             clip,
             range: start..out.len() as u32,
         });
+        // The block, underline and beam are blended by difference on the
+        // page. A blend can't read what is under it here, so what is under
+        // it is drawn again, every colour as the blend shows it, clipped to
+        // the cursor: the cell's background (with any selection washed in),
+        // then the row's glyphs, pieces and lines (a neighbour's overhang
+        // too). Antialiased glyph edges are mixed from the blended ends,
+        // and a colour emoji under it is drawn as it is.
+        if matches!(shape, 1..=3) && room(out, 1 + under.len()) {
+            let (x, y, w, h) = match shape {
+                2 => {
+                    let t = (2.0 * d).round();
+                    (cl, cb - t, cr - cl, t)
+                }
+                3 => (cl, ct, (2.0 * d).round(), cb - ct),
+                _ => (cl, ct, cr - cl, cb - ct),
+            };
+            let cell = g.cell(cx as u16, cy as u16);
+            let mut bg = if cell.bg == DEFAULT_BG {
+                s.void
+            } else {
+                rgb(cell.bg).to_le_bytes()
+            };
+            bg[3] = 255;
+            if cell.attrs & A_SELECTED != 0 {
+                bg = over(bg, s.selection);
+            }
+            let first = out.len() as u32;
+            out.push(Inst {
+                pos: [x, y],
+                size: [w, h],
+                glyph: SOLID,
+                color: difference(rgba(bg), s.cursor_fill, k),
+            });
+            for i in under.clone() {
+                let mut v = out[i];
+                if v.glyph & COLOR == 0 {
+                    v.color = difference(v.color, s.cursor_fill, k);
+                }
+                out.push(v);
+            }
+            // The cursor's box in the pane's clip.
+            let (l, t) = (x.max(clip.0 as f32), y.max(clip.1 as f32));
+            let r = (x + w).min((clip.0 + clip.2) as f32);
+            let b = (y + h).min((clip.1 + clip.3) as f32);
+            if r > l && b > t {
+                spans.push(Span {
+                    clip: (l as u32, t as u32, (r - l) as u32, (b - t) as u32),
+                    range: first..out.len() as u32,
+                });
+            } else {
+                out.truncate(first as usize);
+            }
+        }
+        // The pane's corners: the page rounds its border box, so the page
+        // colour goes back over the square fill outside the curve (under
+        // the border's stroke, half its width in, where the page's own
+        // edge is drawn).
+        let [px, py, pw, ph] = pl.frame;
+        let r = (pl.radius * d).min(pw * d / 2.0).min(ph * d / 2.0);
+        if pw > 0.0 && ph > 0.0 && r >= 1.0 && room(out, 4) {
+            let first = out.len() as u32;
+            let (l, t) = (px * d, py * d + top);
+            let (rt, bt) = (l + pw * d, t + ph * d);
+            let inset = ((pl.border * d / 2.0).clamp(0.0, r) * 16.0).round() as u32;
+            for (which, x, y) in [
+                (0, l, t),
+                (1, rt - r, t),
+                (2, l, bt - r),
+                (3, rt - r, bt - r),
+            ] {
+                out.push(Inst {
+                    pos: [x, y],
+                    size: [r, r],
+                    glyph: CORNER | (inset.min(0x3fff) << 2) | which,
+                    color: rgba(s.page),
+                });
+            }
+            spans.push(Span {
+                clip,
+                range: first..out.len() as u32,
+            });
+        }
     }
     missed
 }
@@ -1588,6 +1742,8 @@ mod tests {
                 void: VOID,
                 page: PAGE,
                 selection: [0, 0, 255, 80],
+                cursor_fill: [0x30, 0xc0, 0x90, 255],
+                cursor: [0x30, 0xc0, 0x90, 255],
                 px: 14.0,
                 cw,
                 ch,
@@ -1662,21 +1818,58 @@ mod tests {
             rows: &[Vec<f::CellOut>],
             clusters: &[Cluster],
         ) -> Option<(Vec<u8>, u32, u32)> {
+            render_scene(
+                st,
+                &Scene {
+                    cells,
+                    rows,
+                    clusters,
+                    ..Scene::default()
+                },
+            )
+        }
+
+        /// One pane to draw: its cells, the cursor (column, row, shape),
+        /// whether it has the focus, its rounded frame (a CSS radius and
+        /// border width; 0: square, the frame and fill the whole surface)
+        /// and the glyphs' pad (None: the painter's own).
+        #[derive(Default)]
+        struct Scene<'a> {
+            cells: [f32; 2],
+            rows: &'a [Vec<f::CellOut>],
+            clusters: &'a [Cluster],
+            cursor: (u16, u16, u8),
+            unfocused: bool,
+            radius: f32,
+            border: f32,
+            pad: Option<u32>,
+        }
+
+        fn render_scene(st: &Style, sc: &Scene) -> Option<(Vec<u8>, u32, u32)> {
             let Some((device, queue)) = gpu() else {
                 eprintln!("no GPU adapter: skipping the pixel test");
                 return None;
             };
-            let g = grid(rows, clusters);
+            let cells = sc.cells;
+            let mut g = grid(sc.rows, sc.clusters);
+            g.cursor = sc.cursor;
             let w = ((cells[0] + g.cols as f32 * st.cw) * st.dpr).ceil() as u32 + 8;
             let h = ((cells[1] + g.rows as f32 * st.ch) * st.dpr).ceil() as u32 + 8;
+            let (cw, chh) = (w as f32 / st.dpr, h as f32 / st.dpr);
+            let b = sc.border;
             let mut snaps = Snaps::default();
             snaps.by_id.insert(
                 1,
                 Snap {
                     place: Place {
                         id: 1,
-                        fill: [0.0, 0.0, w as f32 / st.dpr, h as f32 / st.dpr],
+                        // The body inside the border, as the page's is.
+                        fill: [b, b, cw - 2.0 * b, chh - 2.0 * b],
                         cells,
+                        frame: [0.0, 0.0, cw, chh],
+                        radius: sc.radius,
+                        border: b,
+                        focused: !sc.unfocused,
                     },
                     ticket: 1,
                     grid: g,
@@ -1686,6 +1879,9 @@ mod tests {
             let format = wgpu::TextureFormat::Rgba8Unorm;
             let max_dim = device.limits().max_texture_dimension_2d;
             let mut glyphs = Glyphs::new(&device, st, 1, max_dim, &gohu()).unwrap();
+            if let Some(pad) = sc.pad {
+                glyphs.cell.pad = pad;
+            }
             glyphs.next_frame();
             let (mut insts, mut spans) = (Vec::new(), Vec::new());
             let missed = build(
@@ -1721,7 +1917,7 @@ mod tests {
                 &queue,
                 &view,
                 (w, h),
-                PAGE,
+                st.page,
                 &glyphs,
                 &insts,
                 &spans,
@@ -1942,6 +2138,8 @@ mod tests {
                 void: P_VOID,
                 page: P_VOID,
                 selection: [0, 0, 255, 80],
+                cursor_fill: [0xd0, 0xa0, 0x60, 255],
+                cursor: [0xd0, 0xa0, 0x60, 255],
                 px: 14.0,
                 cw,
                 ch,
@@ -2073,6 +2271,605 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// The pixel at (x, y), RGBA.
+        fn at(px: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        }
+
+        fn near(a: [u8; 4], b: [u8; 4]) -> bool {
+            (0..3).all(|i| a[i].abs_diff(b[i]) <= 1)
+        }
+
+        /// Pictures one above another on a dark strip, for a proof sheet.
+        fn stack(parts: &[(Vec<u8>, u32, u32)]) -> (Vec<u8>, u32, u32) {
+            let gap = 12;
+            let w = parts.iter().map(|p| p.1).max().unwrap_or(1);
+            let h = parts.iter().map(|p| p.2 + gap).sum::<u32>() + gap;
+            let mut out = [0x10u8, 0x10, 0x14, 255].repeat((w * h) as usize);
+            let mut y0 = gap;
+            for (px, pw, ph) in parts {
+                for y in 0..*ph {
+                    let s = (y * pw * 4) as usize;
+                    let d = (((y0 + y) * w) * 4) as usize;
+                    out[d..d + (pw * 4) as usize].copy_from_slice(&px[s..s + (pw * 4) as usize]);
+                }
+                y0 += ph + gap;
+            }
+            (out, w, h)
+        }
+
+        /// A picture scaled up k times, pixel for pixel.
+        fn zoom(px: &[u8], w: u32, h: u32, k: u32) -> (Vec<u8>, u32, u32) {
+            let mut out = Vec::with_capacity((4 * w * h * k * k) as usize);
+            for y in 0..h * k {
+                for x in 0..w * k {
+                    out.extend_from_slice(&at(px, w, x / k, y / k));
+                }
+            }
+            (out, w * k, h * k)
+        }
+
+        /// What the page showed before over the native cells: its cursor
+        /// drawn plain (--term-cursor at opacity .6, no blend), as the
+        /// html.gpu rule did, over the rect x, y, w, h.
+        fn plain_cursor(px: &mut [u8], w: u32, rect: (u32, u32, u32, u32), c: [u8; 4]) {
+            let (x0, y0, rw, rh) = rect;
+            for y in y0..y0 + rh {
+                for x in x0..x0 + rw {
+                    let i = ((y * w + x) * 4) as usize;
+                    for k in 0..3 {
+                        px[i + k] = (0.4 * px[i + k] as f32 + 0.6 * c[k] as f32).round() as u8;
+                    }
+                }
+            }
+        }
+
+        /// A cell of the cursor rows: ch on bg (DEFAULT_BG: the void),
+        /// maybe selected.
+        fn cur_cell(ch: char, fg: u32, bg: u32, selected: bool) -> f::CellOut {
+            f::CellOut {
+                cp: ch as u32,
+                fg,
+                bg,
+                attrs: if selected { f::A_SELECTED } else { 0 },
+            }
+        }
+
+        #[test]
+        fn the_cursor_is_blended_as_the_page_blends_it() {
+            let st = style(8.0, 16.0, 2.0);
+            let (fg, bg) = (0xF0_C0_30u32, 0x20_40_A0u32);
+            // █ in fg; a blank on bg; a blank on the void; a selected blank.
+            let rows = vec![vec![
+                cur_cell('█', fg, f::DEFAULT_BG, false),
+                cur_cell(' ', fg, bg, false),
+                cur_cell(' ', fg, f::DEFAULT_BG, false),
+                cur_cell(' ', fg, f::DEFAULT_BG, true),
+                cur_cell(' ', fg, f::DEFAULT_BG, false),
+            ]];
+            let opaque = |v: u32| rgb(v).to_le_bytes();
+            let mut void = st.void;
+            void[3] = 255;
+            let under = [opaque(fg), opaque(bg), void, over(void, st.selection)];
+            let scene = |cursor, unfocused| Scene {
+                rows: &rows,
+                cursor,
+                unfocused,
+                ..Scene::default()
+            };
+            let Some((plain, w, _)) = render_scene(&st, &scene((0, 0, 0), false)) else {
+                return;
+            };
+            let (cw, ch) = (16u32, 32u32);
+            let mut bad = Vec::new();
+            for (x, want_under) in under.iter().enumerate() {
+                for (shape, unfocused) in [(1, false), (1, true), (2, false), (3, false)] {
+                    let (px, _, _) =
+                        render_scene(&st, &scene((x as u16, 0, shape), unfocused)).unwrap();
+                    let k = if unfocused { CURSOR_DIM } else { CURSOR_ON };
+                    let blended = difference(rgba(*want_under), st.cursor_fill, k).to_le_bytes();
+                    for py in 0..ch {
+                        for dx in 0..cw {
+                            let px_x = x as u32 * cw + dx;
+                            let inside = match shape {
+                                2 => py >= ch - 4,
+                                3 => dx < 4,
+                                _ => true,
+                            };
+                            let got = at(&px, w, px_x, py);
+                            let want = if inside {
+                                blended
+                            } else {
+                                at(&plain, w, px_x, py)
+                            };
+                            if !near(got, want) {
+                                bad.push(format!(
+                                    "cell {x} shape {shape} unfocused {unfocused}: ({px_x},{py}) {got:?} want {want:?}"
+                                ));
+                            }
+                        }
+                    }
+                    // Nothing outside the cursor's cell changes.
+                    for px_x in (0..5 * cw).filter(|v| v / cw != x as u32) {
+                        let (got, want) = (at(&px, w, px_x, ch / 2), at(&plain, w, px_x, ch / 2));
+                        if got != want {
+                            bad.push(format!("cell {x} shape {shape}: ({px_x}) outside changed"));
+                        }
+                    }
+                }
+                // Hollow: a 1px (2 device px) frame in the cursor colour at
+                // .85 over the cell; the inside unchanged.
+                let (px, _, _) = render_scene(&st, &scene((x as u16, 0, 4), false)).unwrap();
+                let c = st.cursor;
+                let framed = over(
+                    *want_under,
+                    [c[0], c[1], c[2], (255.0 * CURSOR_ON).round() as u8],
+                );
+                let x0 = x as u32 * cw;
+                for (px_x, py, want) in [
+                    (x0, ch / 2, framed),
+                    (x0 + 1, ch / 2, framed),
+                    (x0 + cw - 1, ch / 2, framed),
+                    (x0 + cw / 2, 0, framed),
+                    (x0 + cw / 2, ch - 1, framed),
+                    (x0 + cw / 2, ch / 2, at(&plain, w, x0 + cw / 2, ch / 2)),
+                ] {
+                    let got = at(&px, w, px_x, py);
+                    if !near(got, want) {
+                        bad.push(format!(
+                            "cell {x} hollow: ({px_x},{py}) {got:?} want {want:?}"
+                        ));
+                    }
+                }
+            }
+            assert!(
+                bad.is_empty(),
+                "{} bad pixels, first: {:#?}",
+                bad.len(),
+                &bad[..bad.len().min(12)]
+            );
+        }
+
+        #[test]
+        fn a_glyph_under_the_cursor_is_inverted_with_its_cell() {
+            // The page's difference blend inverts the letter with its cell:
+            // its ink shows as |fill - fg|, not as the fill.
+            let st = sheet_style(None);
+            let rows = vec![Row::new(0).text("aHa", 0).cells];
+            let Some((px, w, _)) = render_scene(
+                &st,
+                &Scene {
+                    rows: &rows,
+                    cursor: (1, 0, 1),
+                    ..Scene::default()
+                },
+            ) else {
+                return;
+            };
+            let fg = difference(rgb(P_FG), st.cursor_fill, CURSOR_ON).to_le_bytes();
+            let bg = difference(rgba(P_VOID), st.cursor_fill, CURSOR_ON).to_le_bytes();
+            let cell = cells_px(&px, w, &st, 0, 1, 2);
+            let n = |c: [u8; 4]| {
+                cell.iter()
+                    .filter(|p| near([p[0], p[1], p[2], 255], c))
+                    .count()
+            };
+            assert!(n(fg) > 30, "the H's ink is not inverted: {} pixels", n(fg));
+            assert!(n(bg) > cell.len() / 2, "the cell is not inverted");
+        }
+
+        #[test]
+        fn pane_corners_are_rounded_as_the_page_rounds_them() {
+            let st = style(8.0, 16.0, 2.0);
+            let rows = vec![vec![ink(' ', 0, 0, false); 8]; 3];
+            let scene = |radius| Scene {
+                rows: &rows,
+                cells: [7.0, 5.0],
+                radius,
+                border: 1.0,
+                ..Scene::default()
+            };
+            let Some((px, w, h)) = render_scene(&st, &scene(8.0)) else {
+                return;
+            };
+            let void = VOID;
+            // The body starts inside the 1px (2 device px) border; the
+            // page's curve (radius 8, 16 device px) leaves its corner pixel
+            // the page's colour, and the void starts on the curve.
+            for (x, y) in [(2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)] {
+                assert!(
+                    near(at(&px, w, x, y), PAGE),
+                    "corner ({x},{y}) is {:?}",
+                    at(&px, w, x, y)
+                );
+            }
+            for (x, y) in [
+                (16, 16),
+                (w - 17, 16),
+                (16, h - 17),
+                (w - 17, h - 17),
+                (6, 30),
+                (30, 6),
+            ] {
+                assert!(
+                    near(at(&px, w, x, y), void),
+                    "inside ({x},{y}) is {:?}",
+                    at(&px, w, x, y)
+                );
+            }
+            // Antialiased on the curve: some pixel there is between.
+            let mixed = (0..16).any(|i| {
+                let p = at(&px, w, i, i);
+                p[0] != PAGE[0] && p[0] != void[0]
+            });
+            assert!(mixed, "the curve has no antialiased pixel");
+            // Square (radius 0) as before: the void to the corner.
+            let (sq, _, _) = render_scene(&st, &scene(0.0)).unwrap();
+            assert!(near(at(&sq, w, 2, 2), void));
+        }
+
+        #[test]
+        fn wide_box_characters_span_both_cells() {
+            let st = style(8.0, 16.0, 2.0);
+            let line = |c: char, x: usize, y: usize| ink(c, x, y, false);
+            let fg = |c: &f::CellOut| c.fg;
+            // ─ narrow, ─ wide (two cells), ─ narrow; │ and █ wide.
+            let mut r0 = vec![
+                line('─', 0, 0),
+                line('─', 1, 0),
+                line('\0', 2, 0),
+                line('─', 3, 0),
+            ];
+            let colour = fg(&r0[0]);
+            for c in &mut r0 {
+                c.fg = colour;
+            }
+            let r1 = vec![
+                line(' ', 0, 1),
+                line('│', 1, 1),
+                line('\0', 2, 1),
+                line(' ', 3, 1),
+            ];
+            let r2 = vec![
+                line(' ', 0, 2),
+                line('█', 1, 2),
+                line('\0', 2, 2),
+                line(' ', 3, 2),
+            ];
+            let rows = vec![r0, r1, r2];
+            let Some((px, w, _)) = render(&st, [0.0, 0.0], &rows) else {
+                return;
+            };
+            let (cw, ch) = (16u32, 32u32);
+            // ─: one ink row straight across all four cells, as thick in the
+            // wide cell as in the narrow ones.
+            let thick = |x: u32| (0..ch).filter(|&y| red(&px, w, x, y) == FG_R).count();
+            assert!(
+                (0..ch).any(|y| (0..4 * cw).all(|x| red(&px, w, x, y) == FG_R)),
+                "─ is not one line across the wide cell"
+            );
+            let t = thick(cw / 2);
+            for x in [cw + 1, 2 * cw - 1, 2 * cw + 1, 3 * cw - 1] {
+                assert_eq!(thick(x), t, "─ at x {x} is not as thick as its neighbours");
+            }
+            // │: one stroke down the middle of the two cells (their shared
+            // edge), top to bottom.
+            let cols: Vec<u32> = (cw..3 * cw)
+                .filter(|&x| (ch..2 * ch).all(|y| red(&px, w, x, y) == FG_R))
+                .collect();
+            assert!(!cols.is_empty(), "│ is not drawn top to bottom");
+            let mid = cols.iter().sum::<u32>() as f32 / cols.len() as f32;
+            assert!(
+                (mid - 2.0 * cw as f32).abs() <= 1.0,
+                "│ is centred at {mid}, not {}",
+                2 * cw
+            );
+            // █: both cells, every pixel.
+            for y in 2 * ch..3 * ch {
+                for x in cw..3 * cw {
+                    assert_eq!(red(&px, w, x, y), FG_R, "█ misses ({x},{y})");
+                }
+            }
+        }
+
+        /// The bearing sheet's style: the face at 20 px, where Menlo's
+        /// italic tails reach past their cells' left edges.
+        fn big_style(face: Option<&str>) -> Style {
+            let mut st = sheet_style(face);
+            let k = 20.0 / 14.0;
+            st.px = 20.0;
+            st.cw = (st.cw * k).round();
+            st.ch = (st.ch * k).round();
+            st.base = (st.base * k).round();
+            st
+        }
+
+        #[test]
+        fn a_left_reaching_italic_is_not_cut() {
+            use f::{A_BOLD as B, A_ITALIC as I};
+            let st = big_style(Some("Menlo"));
+            // A blank, then the glyph: its ink in the blank cell is its tail.
+            let cases = [('j', B | I), ('y', I), ('y', B | I), ('p', B | I)];
+            let dw = |x: usize| (x as f32 * st.cw * st.dpr).round() as u32;
+            for (c, attrs) in cases {
+                let rows = vec![Row::new(0).text(&format!(" {c}"), attrs).cells];
+                let scene = |pad| Scene {
+                    rows: &rows,
+                    pad,
+                    ..Scene::default()
+                };
+                let Some((now, w, _)) = render_scene(&st, &scene(None)) else {
+                    return;
+                };
+                let (before, _, _) = render_scene(&st, &scene(Some(0))).unwrap();
+                let tail = inked(&now, w, &st, 0, 0, dw(1));
+                assert!(tail > 0, "{c} ({attrs}): no ink left of its cell");
+                assert_eq!(
+                    inked(&before, w, &st, 0, 0, dw(1)),
+                    0,
+                    "{c} ({attrs}): drawn at pad 0 it is cut"
+                );
+                // The glyph itself is where it was: only the tail is new.
+                assert_eq!(
+                    cells_px(&now, w, &st, 0, 1, 2),
+                    cells_px(&before, w, &st, 0, 1, 2),
+                    "{c} ({attrs}): the glyph moved"
+                );
+            }
+        }
+
+        /// The look sheets (cursor, corners, wide box drawing, italic
+        /// tails), each drawn as the painter draws it now and as it drew it
+        /// before, written with RSZ_GPU_PROOF.
+        #[test]
+        fn proof_sheets_of_the_page_look() {
+            use f::{A_BOLD as B, A_ITALIC as I};
+            if gpu().is_none() {
+                return;
+            }
+            // Cursor: every shape, on text, a coloured cell and a selection,
+            // in a focused pane and another. Before: the page's plain cursor
+            // over the native cells.
+            let st = sheet_style(Some("Menlo"));
+            let text = "$ echo \"Hello, world\"  ok  sel ";
+            let mut cells = Row::new(0).text(text, 0).cells;
+            for c in &mut cells[24..26] {
+                c.bg = 0x2a6040;
+            }
+            for c in &mut cells[28..31] {
+                c.attrs |= f::A_SELECTED;
+            }
+            let rows = vec![cells];
+            let (cw, ch) = (
+                (st.cw * st.dpr).round() as u32,
+                (st.ch * st.dpr).round() as u32,
+            );
+            let cases: [(u16, u8, bool); 7] = [
+                (8, 1, false),
+                (8, 1, true),
+                (8, 2, false),
+                (8, 3, false),
+                (8, 4, false),
+                (24, 1, false),
+                (29, 1, false),
+            ];
+            let (mut after, mut before) = (Vec::new(), Vec::new());
+            for (x, shape, unfocused) in cases {
+                let sc = Scene {
+                    rows: &rows,
+                    cursor: (x, 0, shape),
+                    unfocused,
+                    ..Scene::default()
+                };
+                after.push(render_scene(&st, &sc).unwrap());
+                let (mut px, w, h) = render_scene(
+                    &st,
+                    &Scene {
+                        cursor: (0, 0, 0),
+                        ..sc
+                    },
+                )
+                .unwrap();
+                let x0 = x as u32 * cw;
+                let rects: Vec<(u32, u32, u32, u32)> = match shape {
+                    2 => vec![(x0, ch - 4, cw, 4)],
+                    3 => vec![(x0, 0, 4, ch)],
+                    4 => vec![
+                        (x0, 0, cw, 2),
+                        (x0, ch - 2, cw, 2),
+                        (x0, 2, 2, ch - 4),
+                        (x0 + cw - 2, 2, 2, ch - 4),
+                    ],
+                    _ => vec![(x0, 0, cw, ch)],
+                };
+                for r in rects {
+                    plain_cursor(&mut px, w, r, st.cursor);
+                }
+                before.push((px, w, h));
+            }
+            let (px, w, h) = stack(&after);
+            proof_png("look-cursor-after", &px, w, h);
+            let (px, w, h) = stack(&before);
+            proof_png("look-cursor-before", &px, w, h);
+
+            // Corners: a pane rounded at 8 CSS px with a 1px border, its
+            // four corners zoomed 6 times. Before: square.
+            let rows = vec![vec![Row::cell(' ' as u32, 0); 12]; 3];
+            for (name, radius) in [("after", 8.0), ("before", 0.0)] {
+                let mut st = sheet_style(None);
+                st.page = [0x3a, 0x3a, 0x48, 255];
+                let (px, w, h) = render_scene(
+                    &st,
+                    &Scene {
+                        rows: &rows,
+                        cells: [7.0, 5.0],
+                        radius,
+                        border: 1.0,
+                        ..Scene::default()
+                    },
+                )
+                .unwrap();
+                let n = 28;
+                let mut parts = Vec::new();
+                for (x0, y0) in [(0, 0), (w - n, 0), (0, h - n), (w - n, h - n)] {
+                    let mut crop = Vec::new();
+                    for y in y0..y0 + n {
+                        for x in x0..x0 + n {
+                            crop.extend_from_slice(&at(&px, w, x, y));
+                        }
+                    }
+                    parts.push(zoom(&crop, n, n, 6));
+                }
+                let (px, w, h) = stack(&[(px, w, h), stack(&parts[..2]), stack(&parts[2..])]);
+                proof_png(&format!("look-corners-{name}"), &px, w, h);
+            }
+
+            // Wide box drawing: wide cells between narrow ones (Gohu).
+            let st = sheet_style(None);
+            let narrow = |s: &str| Row::new(0).text(s, 0).cells;
+            let wide = |c: char| vec![Row::cell(c as u32, 0), Row::cell(0, 0)];
+            let mk = |parts: Vec<Vec<f::CellOut>>| parts.concat();
+            let rows = vec![
+                mk(vec![
+                    narrow("wide ─  ──"),
+                    wide('─'),
+                    narrow("──"),
+                    wide('━'),
+                    narrow("──"),
+                    wide('═'),
+                    narrow("═"),
+                ]),
+                mk(vec![
+                    narrow("wide │  "),
+                    wide('│'),
+                    narrow(" "),
+                    wide('┃'),
+                    narrow(" "),
+                    wide('║'),
+                    narrow(" "),
+                    wide('┼'),
+                    narrow(" "),
+                    wide('╋'),
+                ]),
+                mk(vec![
+                    narrow("corners "),
+                    wide('╭'),
+                    wide('─'),
+                    wide('╮'),
+                    narrow(" "),
+                    wide('┌'),
+                    wide('┐'),
+                ]),
+                mk(vec![
+                    narrow("        "),
+                    wide('╰'),
+                    wide('─'),
+                    wide('╯'),
+                    narrow(" "),
+                    wide('└'),
+                    wide('┘'),
+                ]),
+                mk(vec![
+                    narrow("blocks  "),
+                    wide('█'),
+                    wide('▀'),
+                    wide('▄'),
+                    wide('░'),
+                    wide('▒'),
+                    wide('▓'),
+                ]),
+                narrow("narrow  ╭─╮ ┌┐ █▀▄░▒▓"),
+            ];
+            let (px, w, h) = render(&st, [0.0, 0.0], &rows).unwrap();
+            let (px, w, h) = zoom(&px, w, h, 2);
+            proof_png("look-wide-box-after", &px, w, h);
+
+            // Italic tails: Menlo at 20 px, each letter after a blank.
+            let mut parts = (Vec::new(), Vec::new());
+            for face in [Some("Menlo"), Some("Monaco"), None] {
+                let st = big_style(face);
+                let rows = vec![
+                    Row::new(0).text(" j f y p g  j f y p g", I).cells,
+                    Row::new(1).text(" j f y p g  j f y p g", B | I).cells,
+                ];
+                let sc = |pad| Scene {
+                    rows: &rows,
+                    pad,
+                    ..Scene::default()
+                };
+                let (px, w, h) = render_scene(&st, &sc(None)).unwrap();
+                parts.0.push(zoom(&px, w, h, 2));
+                let (px, w, h) = render_scene(&st, &sc(Some(0))).unwrap();
+                parts.1.push(zoom(&px, w, h, 2));
+            }
+            let (px, w, h) = stack(&parts.0);
+            proof_png("look-italic-tails-after", &px, w, h);
+            let (px, w, h) = stack(&parts.1);
+            proof_png("look-italic-tails-before", &px, w, h);
+        }
+
+        #[test]
+        fn the_pad_leaves_the_right_overhang_whole() {
+            // The pad takes room from the right of a narrow glyph's pair:
+            // what an italic's top or a bold strike draws over the next
+            // cell must still be there (as drawn with no pad).
+            use f::{A_BOLD as B, A_ITALIC as I};
+            for face in [None, Some("Menlo"), Some("Monaco"), Some("SF Mono")] {
+                for st in [sheet_style(face), big_style(face)] {
+                    for attrs in [I, B | I, B] {
+                        let rows = vec![Row::new(0).text("f W / @ M  ", attrs).cells];
+                        let scene = |pad| Scene {
+                            rows: &rows,
+                            pad,
+                            ..Scene::default()
+                        };
+                        let Some((now, w, _)) = render_scene(&st, &scene(None)) else {
+                            return;
+                        };
+                        let (before, _, _) = render_scene(&st, &scene(Some(0))).unwrap();
+                        // Every pixel the overhang inked with no pad is
+                        // inked alike now (the next glyph's tail may add
+                        // more: that is the pad's point).
+                        for x in [1, 3, 5, 7, 9] {
+                            let now = cells_px(&now, w, &st, 0, x, x + 1);
+                            let before = cells_px(&before, w, &st, 0, x, x + 1);
+                            let lost = now
+                                .iter()
+                                .zip(&before)
+                                .filter(|(n, b)| b[..] != P_VOID[..3] && n != b)
+                                .count();
+                            let ink = before.iter().filter(|b| b[..] != P_VOID[..3]).count();
+                            assert_eq!(
+                                lost, 0,
+                                "{face:?} {attrs} px {}: {lost} of {ink} overhang pixels in cell {x} changed",
+                                st.px
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Ink pixels of row y in device columns [x0, x1): not the void.
+        fn inked(px: &[u8], w: u32, st: &Style, y: usize, x0: u32, x1: u32) -> usize {
+            let ch = st.ch * st.dpr;
+            let (t, b) = (
+                (y as f32 * ch).round() as u32,
+                ((y + 1) as f32 * ch).round() as u32,
+            );
+            let mut n = 0;
+            for py in t..b {
+                for x in x0..x1 {
+                    let i = ((py * w + x) * 4) as usize;
+                    if (0..3).any(|k| px[i + k].abs_diff(P_VOID[k]) > 8) {
+                        n += 1;
+                    }
+                }
+            }
+            n
         }
 
         #[test]

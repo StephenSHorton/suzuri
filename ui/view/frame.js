@@ -302,8 +302,10 @@ export class Screen {
             }
             if (s) { text(s, sx * cw, top + base); s = "" }
             if (cp === 0 || cp === 0x20) continue
-            // Box drawing, blocks and wedges: drawn into the cell, as Go does.
-            if (cp >= 0x2500 && drawCellGlyph(ctx, cp, (col + i) * cw, top, cw, ch)) continue
+            // Box drawing, blocks and wedges: drawn into the cell, as Go does
+            // (across both cells of a wide one, as the native painter does).
+            const bw = i + 1 < n && dv.getUint32(p + (i + 1) * 4, true) === 0 ? 2 * cw : cw
+            if (cp >= 0x2500 && drawCellGlyph(ctx, cp, (col + i) * cw, top, bw, ch)) continue
             // A one-codepoint wide pictograph (😀): the emoji path too.
             if (cp > 0x7f && i + 1 < n && dv.getUint32(p + (i + 1) * 4, true) === 0 && PICTO.test(String.fromCodePoint(cp))) {
               this.drawCluster(ctx, String.fromCodePoint(cp), 2, (col + i) * cw, top, cw, ch, base, runFont, text)
