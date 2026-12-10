@@ -3,10 +3,17 @@
 //! The web page keeps everything it does today: keys, IME, the mouse,
 //! selection, the cursor, the input bar, images, menus and dialogs. Only the
 //! cells move: a native view sits *under* a see-through webview and paints
-//! every pane's cells with wgpu (Metal), at the display's refresh rate rather
-//! than the webview's requestAnimationFrame (60 Hz in WKWebView, even on a
-//! 120 Hz screen). Because the page is on top, nothing in it has to know
-//! the painter is there beyond leaving the pane bodies unpainted.
+//! every pane's cells with wgpu (Metal on macOS, Direct3D 12 on Windows), at
+//! the display's refresh rate rather than the webview's
+//! requestAnimationFrame (60 Hz in WKWebView, even on a 120 Hz screen).
+//! Because the page is on top, nothing in it has to know the painter is
+//! there beyond leaving the pane bodies unpainted.
+//!
+//! The view under the page is per system: an NSView under the WKWebView
+//! (`mac.rs`), or a child window under the WebView2 in its host window
+//! (`win.rs`). So are the faces: CoreText (`fonts.rs`) or DirectWrite
+//! (`dwrite.rs`), with the bundled Gohu drawn the same everywhere
+//! (`ink.rs`).
 //!
 //! Flow, per pane:
 //! 1. the app hands each frame to [`Gpu::frame`] (instead of to the page);
@@ -31,18 +38,30 @@
 //! nothing were drawn, and the hook set with [`Gpu::on_failed`] runs, so the
 //! app can hand painting back to the page.
 //!
-//! macOS only for now; elsewhere [`Gpu::attach`] says so and the app keeps
-//! painting in the page. The decoder ([`grid`]) builds everywhere.
+//! macOS and Windows (build.rs's `painter` cfg); elsewhere [`Gpu::attach`]
+//! says so and the app keeps painting in the page. The decoder ([`grid`])
+//! builds everywhere.
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(painter, test))]
 mod boxdraw;
-#[cfg(target_os = "macos")]
+#[cfg(painter)]
+#[cfg_attr(windows, path = "dwrite.rs")]
 mod fonts;
 pub mod grid;
+#[cfg(painter)]
+mod ink;
 #[cfg(target_os = "macos")]
 mod mac;
-#[cfg(target_os = "macos")]
+#[cfg(painter)]
 mod render;
+#[cfg(windows)]
+mod win;
+
+/// The system's view under the page.
+#[cfg(target_os = "macos")]
+use mac as platform;
+#[cfg(windows)]
+use win as platform;
 
 use parking_lot::{Condvar, Mutex, ReentrantMutex};
 use std::cell::Cell;
@@ -169,7 +188,7 @@ pub(crate) struct State {
     pub backing_off: bool,
     /// The watcher is waiting with no deadline (wake it through
     /// Shared::stall when a wait for a drawable starts).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(painter), allow(dead_code))]
     pub watch_idle: bool,
 }
 
@@ -194,7 +213,7 @@ impl State {
     /// now and later ones at once until [`State::backed_off`] (the sleep can
     /// outlast a pane's ack timeout); `release` answers them even for an
     /// at-once retry. Returns the frames to report, outside the lock.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(any(painter, test)), allow(dead_code))]
     pub(crate) fn back_off(&mut self, release: bool, backing_off: bool) -> Vec<Report> {
         self.acquiring = None;
         self.backing_off = backing_off;
@@ -207,7 +226,7 @@ impl State {
     }
 
     /// The backoff is over: frames wait on the next drawable again.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(any(painter, test)), allow(dead_code))]
     pub(crate) fn backed_off(&mut self) {
         self.backing_off = false;
     }
@@ -286,28 +305,29 @@ pub(crate) struct Shared {
     pub on_failed: Mutex<Option<Failed>>,
     /// The render thread's life, and the painter's view waiting on its end
     /// to be released (Shared::release_view).
-    #[cfg(target_os = "macos")]
+    #[cfg(painter)]
     pub render: Mutex<RenderLife>,
 }
 
 /// Whether the render thread runs, for the painter's view: wgpu's surface
-/// keeps an eye on the view's layer, so the view is released only once the
-/// thread (and its surface) is gone.
-#[cfg(target_os = "macos")]
+/// keeps an eye on the view's layer (on Windows, its swap chain draws into
+/// the view's window), so the view is released only once the thread (and
+/// its surface) is gone.
+#[cfg(painter)]
 #[derive(Default)]
 pub(crate) struct RenderLife {
     pub started: bool,
     pub ended: bool,
     /// Out of the window, waiting for the thread to end.
-    pub view: Option<mac::MainOnly>,
+    pub view: Option<platform::MainOnly>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(painter)]
 impl Shared {
     /// The painter's view is out of the window: released now if the
     /// render thread never started or has ended, else when it ends (on the
     /// main thread either way, MainOnly).
-    pub(crate) fn release_view(&self, view: mac::MainOnly) {
+    pub(crate) fn release_view(&self, view: platform::MainOnly) {
         let mut r = self.render.lock();
         if r.started && !r.ended {
             r.view = Some(view);
@@ -334,8 +354,8 @@ impl Shared {
     }
 }
 
-// Only the render thread (macOS) and the tests use these.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// Only the render thread (macOS, Windows) and the tests use these.
+#[cfg_attr(not(painter), allow(dead_code))]
 impl Shared {
     /// Stop painting for good: report every unreported frame (so no pane
     /// waits on its ack), answer later frames at once, and tell the app.
@@ -368,14 +388,14 @@ impl Shared {
 #[derive(Clone)]
 pub struct Gpu {
     sh: Arc<Shared>,
-    #[cfg(target_os = "macos")]
+    #[cfg(painter)]
     /// None only in tests, which run the painter's bookkeeping without a
     /// window.
-    view: Option<Arc<mac::View>>,
+    view: Option<Arc<platform::View>>,
 }
 
-// Only the render thread (macOS) and the tests use these.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// Only the render thread (macOS, Windows) and the tests use these.
+#[cfg_attr(not(painter), allow(dead_code))]
 impl Shared {
     /// The stall watcher, on its own thread until the painter closes or
     /// fails: once the render thread has waited STALL for one drawable,
@@ -432,8 +452,8 @@ pub(crate) fn report(done: Vec<Report>) {
 }
 
 impl Gpu {
-    // Only attach (macOS) and the tests build one.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    // Only attach (macOS, Windows) and the tests build one.
+    #[cfg_attr(not(any(painter, test)), allow(dead_code))]
     fn shared() -> Arc<Shared> {
         Arc::new(Shared {
             st: Mutex::new(State {
@@ -455,7 +475,7 @@ impl Gpu {
             wake: Condvar::new(),
             stall: Condvar::new(),
             on_failed: Mutex::new(None),
-            #[cfg(target_os = "macos")]
+            #[cfg(painter)]
             render: Mutex::new(RenderLife::default()),
         })
     }
@@ -490,11 +510,48 @@ impl Gpu {
         })
     }
 
+    /// Put a painter under the WebView2 that `controller` hosts and make the
+    /// webview see through (its default background transparent). `font` is
+    /// the bundled face's file (TTF/OTF). On the thread that owns the
+    /// webview's window (the app's main thread). All or nothing: on an
+    /// error the painter's window is gone again and the webview paints its
+    /// background as before.
+    ///
     /// # Safety
-    /// None needed: there is no painter off macOS.
-    #[cfg(not(target_os = "macos"))]
+    /// None beyond the controller being live, which holding it ensures; it
+    /// is unsafe only to match the macOS attach.
+    #[cfg(windows)]
+    pub unsafe fn attach(
+        controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+        font: Vec<u8>,
+    ) -> Result<Gpu, String> {
+        let sh = Gpu::shared();
+        let (view, target) = win::View::under(controller)?;
+        // Only once the painter runs does the page go see-through.
+        let started =
+            render::spawn(Arc::clone(&sh), target, font).and_then(|()| view.see_through());
+        if let Err(e) = started {
+            // The render thread may have started before a later step
+            // failed: stop it too. remove puts the background back.
+            sh.st.lock().closed = true;
+            sh.wake.notify_all();
+            sh.stall.notify_all();
+            if let Some(v) = view.remove() {
+                sh.release_view(v);
+            }
+            return Err(e);
+        }
+        Ok(Gpu {
+            sh,
+            view: Some(Arc::new(view)),
+        })
+    }
+
+    /// # Safety
+    /// None needed: there is no painter off macOS and Windows.
+    #[cfg(not(painter))]
     pub unsafe fn attach(_webview: *mut std::ffi::c_void, _font: Vec<u8>) -> Result<Gpu, String> {
-        Err("native painting is only on macOS for now".into())
+        Err("native painting is only on macOS and Windows".into())
     }
 
     /// A pane whose frames will come through [`Gpu::frame`].
@@ -616,9 +673,9 @@ impl Gpu {
     /// `inner_height` is the page's (window.innerHeight): a webview that
     /// starts under the title bar is taller than its page. Main thread only.
     pub fn layout(&self, places: &[Place], inner_height: f32) {
-        #[cfg(target_os = "macos")]
+        #[cfg(painter)]
         let geo = self.view.as_ref().and_then(|v| v.geometry(inner_height));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(painter))]
         let geo: Option<((u32, u32), f32)> = {
             let _ = inner_height;
             None
@@ -672,7 +729,7 @@ impl Gpu {
     /// again (the page's last innerHeight stands until its next layout).
     /// Main thread only; elsewhere it does nothing.
     pub fn refresh_geometry(&self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(painter)]
         if let Some((size, top)) = self.view.as_ref().and_then(|v| v.geometry_again()) {
             let mut st = self.sh.st.lock();
             if st.size != size || st.top != top {
@@ -699,7 +756,7 @@ impl Gpu {
         self.sh.wake.notify_one();
         drop(st);
         report(done);
-        #[cfg(target_os = "macos")]
+        #[cfg(painter)]
         if let Some(v) = self.view.as_ref().and_then(|v| v.remove()) {
             self.sh.release_view(v);
         }
@@ -715,7 +772,7 @@ mod tests {
     fn headless() -> Gpu {
         Gpu {
             sh: Gpu::shared(),
-            #[cfg(target_os = "macos")]
+            #[cfg(painter)]
             view: None,
         }
     }

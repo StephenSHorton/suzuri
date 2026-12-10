@@ -11,13 +11,13 @@ name = "suzuri"
 path = "src/main.rs"
 
 [features]
-# Native pane painting with wgpu (macOS; app/src/gpu.rs), on by default.
-# Settings › Look › Native painting turns it off at run time; RSZ_PAINT
-# (gpu, page, worker) overrides that for benches. rsz-gpu is a macOS-only
-# dependency, so on Windows and Linux the feature is on but builds nothing:
-# build.rs sets the `gpu_paint` cfg only for a macOS target, and the code
-# checks that cfg, not the feature. `--no-default-features` leaves it out
-# on the Mac too.
+# Native pane painting with wgpu (macOS and Windows; app/src/gpu.rs), on by
+# default. Settings › Look › Native painting turns it off at run time;
+# RSZ_PAINT (gpu, page, worker) overrides that for benches. rsz-gpu is a
+# macOS and Windows dependency, so on Linux the feature is on but builds
+# nothing: build.rs sets the `gpu_paint` cfg only for a macOS or Windows
+# target, and the code checks that cfg, not the feature.
+# `--no-default-features` leaves it out there too.
 default = ["gpu-paint"]
 gpu-paint = ["dep:rsz-gpu"]
 
@@ -46,9 +46,9 @@ log = "0.4"
 # Desktop notice cards (notices.rs); the lib is `toast`.
 rust-toast = { git = "https://github.com/StephenSHorton/rust-toast", tag = "v0.6.0" }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# Native pane painting (gpu.rs), with the gpu-paint feature: macOS only, so
-# Windows and Linux builds link no wgpu.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+# Native pane painting (gpu.rs), with the gpu-paint feature: macOS and
+# Windows, so Linux builds link no wgpu.
 rsz-gpu = { path = "../crates/gpu", optional = true }
 
 [target.'cfg(unix)'.dependencies]

@@ -6,7 +6,7 @@ use crate::boxdraw;
 use crate::fonts::{self, Fonts, Ink, Text};
 use crate::grid::Grid;
 use crate::grid::{A_BOLD, A_HIDDEN, A_ITALIC, A_SELECTED, A_STRIKE, A_UNDERLINE, DEFAULT_BG};
-use crate::mac::Target;
+use crate::platform::{self, Target};
 use crate::{Place, Shared, State, Style};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -713,7 +713,7 @@ fn build(
                         continue;
                     }
                 }
-                // A cluster draws whole (shaped by CoreText); a cell
+                // A cluster draws whole (shaped by the system); a cell
                 // without one draws its code point.
                 let text = match cluster {
                     Some((_, s)) => Text::Cluster(s),
@@ -886,15 +886,11 @@ fn check(errors: &Errors) -> Result<(), String> {
 }
 
 pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<(), String> {
-    use raw_window_handle::*;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::METAL,
+        backends: platform::BACKENDS,
         ..Default::default()
     });
-    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-        raw_display_handle: RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
-        raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(target.0)),
-    };
+    let target = target.surface_target();
     let surface = unsafe { instance.create_surface_unsafe(target) }.map_err(|e| e.to_string())?;
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
@@ -934,7 +930,7 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
         .or(caps.formats.first().copied())
         .ok_or("the surface offers no formats")?;
     // The bundled face must load; the faces themselves are made on the
-    // render thread (CoreText's may not cross threads).
+    // render thread (CoreText's and Direct2D's may not cross threads).
     ab_glyph::FontVec::try_from_vec(font.clone()).map_err(|e| format!("font: {e}"))?;
     let (fail, watch, life) = (Arc::clone(&sh), Arc::clone(&sh), Arc::clone(&sh));
     std::thread::Builder::new()
@@ -942,11 +938,8 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
         .spawn(move || {
             // The painter is what you look at while you type: at the default
             // priority macOS lets it stall for 100-300 ms while the app is in
-            // the background, so it runs as user-interactive.
-            unsafe extern "C" {
-                fn pthread_set_qos_class_self_np(qos: u32, rel: i32) -> i32;
-            }
-            unsafe { pthread_set_qos_class_self_np(0x21, 0) };
+            // the background, so it runs at an interactive priority.
+            platform::boost_thread();
             // Frames taken from the state and not yet reported.
             let mut inflight = Vec::new();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1542,7 +1535,7 @@ mod tests {
     }
 
     // Headless pixel tests: the real build() and Pipe::draw into an
-    // offscreen texture, read back. Metal needs no window; with no adapter
+    // offscreen texture, read back. Metal and Direct3D 12 need no window; with no adapter
     // (a CI box without a GPU) they skip.
     mod pixels {
         use super::*;
@@ -1557,7 +1550,7 @@ mod tests {
 
         fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::METAL,
+                backends: platform::BACKENDS,
                 ..Default::default()
             });
             let adapter =
@@ -1928,6 +1921,8 @@ mod tests {
                 }
                 Some("Menlo") => (8.0, (0.9282, 0.2358)),
                 Some("SF Mono") => (8.0, (0.9668, 0.2109)),
+                Some("Consolas") => (8.0, (0.9199, 0.2510)),
+                Some("Cascadia Mono") => (8.0, (0.9277, 0.2344)),
                 Some(_) => (8.0, (0.8325, 0.3003)),
             };
             let asc = (em.0 * px).round();
@@ -2010,10 +2005,18 @@ mod tests {
 
         #[test]
         fn proof_sheets_in_each_face() {
+            #[cfg(target_os = "macos")]
             let faces: &[(Option<&str>, &str)] = &[
                 (None, "gohu"),
                 (Some("Menlo"), "menlo"),
                 (Some("SF Mono"), "sf-mono"),
+                (Some("Courier New"), "courier-new"),
+            ];
+            #[cfg(windows)]
+            let faces: &[(Option<&str>, &str)] = &[
+                (None, "gohu"),
+                (Some("Consolas"), "consolas"),
+                (Some("Cascadia Mono"), "cascadia-mono"),
                 (Some("Courier New"), "courier-new"),
             ];
             for (face, name) in faces {
@@ -2042,6 +2045,17 @@ mod tests {
                 }
                 for (e, &col) in EMOJI.iter().zip(&emoji_cols) {
                     let cell = cells_px(&px, w, &st, emoji_row, col, col + 2);
+                    // Windows has no flag glyphs: Segoe UI Emoji draws a
+                    // flag's two letters, in grey, and so does the page in
+                    // WebView2. They are drawn, and that is all to check.
+                    if cfg!(windows) && *e == "🇯🇵" {
+                        let ink = cell
+                            .iter()
+                            .filter(|p| p.iter().zip(P_VOID).any(|(&a, b)| a.abs_diff(b) > 30))
+                            .count();
+                        assert!(ink > 50, "{name}: {e} has {ink} inked pixels");
+                        continue;
+                    }
                     let colour: Vec<&[u8; 3]> = cell.iter().filter(|p| colourful(p)).collect();
                     // The family is mostly grey: ink, and some colour.
                     let ink = cell

@@ -897,7 +897,7 @@ fn config_set(
 fn config_meta() -> serde_json::Value {
     let mut m = config::meta();
     // Settings › Look shows Native painting only where there is a painter
-    // (macOS builds with gpu-paint). Here, not in rsz-settings' meta, which
+    // (macOS and Windows builds with gpu-paint). Here, not in rsz-settings' meta, which
     // Hearth shares.
     m["native_paint"] = gpu::AVAILABLE.into();
     m
