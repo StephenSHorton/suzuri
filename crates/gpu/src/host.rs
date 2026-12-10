@@ -16,6 +16,8 @@
 //!   ack hook; each frame then goes to [`PanePaint::frame`] first, and to
 //!   the page only when that answers [`Routed::Page`]. A pane that ends:
 //!   [`PanePaint::remove`] or [`Painters::forget_pane`].
+//! - a webview that is not a window of its own (a child webview, such as a
+//!   drawer) closing: [`closed`]. A window's painter closes by itself.
 //!
 //! The page leaves its pane bodies clear while its painter runs, and keeps
 //! measuring cells and handling every key, pointer and IME event; frames
@@ -518,6 +520,55 @@ pub fn painter_failed(app: &tauri::AppHandle, label: &str, reason: &str) {
     hand_back(app, label, reason, false);
 }
 
+/// Webview `label` is gone, or going: its painter comes out for good, with
+/// no `gpu-failed` (there is no page to tell) and no warning. Any thread
+/// (the view comes out on the main thread). A painter that had failed and
+/// was waiting for its page's gpu_released is dropped too, so a webview
+/// opened again under the same label starts a painter of its own.
+///
+/// A window's painter closes by itself when the window is destroyed. A
+/// webview that is not a window of its own (a child webview in a window
+/// that stays, such as a drawer) has no such event: the app calls this when
+/// it closes that webview. False when the webview had no painter. Without
+/// a painter in the build it does nothing.
+pub fn closed(app: &tauri::AppHandle, label: &str) -> bool {
+    #[cfg(painter)]
+    {
+        use tauri::Manager;
+        let Some(p) = take(&app.state::<Painters>(), label) else {
+            return false;
+        };
+        log::debug!("gpu painter in {label} closed with its webview");
+        let gpu = p.gpu;
+        if app.run_on_main_thread(move || gpu.close()).is_err() {
+            log::debug!("gpu painter in {label}: the app is closing, its view goes with it");
+        }
+        true
+    }
+    #[cfg(not(painter))]
+    {
+        let _ = (app, label);
+        false
+    }
+}
+
+/// Webview `label`'s painter out of both maps, running or failed.
+#[cfg(painter)]
+fn take(painters: &Painters, label: &str) -> Option<native::Painter> {
+    take_from(&painters.windows, &painters.failed, label)
+}
+
+#[cfg_attr(not(painter), allow(dead_code))]
+fn take_from<V>(
+    running: &Mutex<HashMap<String, V>>,
+    failed: &Mutex<HashMap<String, V>>,
+    label: &str,
+) -> Option<V> {
+    let r = running.lock().remove(label);
+    let f = failed.lock().remove(label);
+    r.or(f)
+}
+
 /// Window `label`'s painter out, the page painting again: a failure
 /// ([`painter_failed`]) or native painting turned off (`off`, gpu_stop).
 /// False when the window had no running painter.
@@ -679,7 +730,8 @@ mod native {
                 g.fail_now("forced by RSZ_GPU_FAIL_MS");
             });
         }
-        // The window: going away takes its painter with it; a resize or a
+        // The window: going away takes its painter with it (a child
+        // webview's host calls super::closed itself); a resize or a
         // move to a screen with another backing scale gives the painter
         // its new surface size at once (the page's layout key covers the
         // scale too, but only once it runs).
@@ -687,10 +739,8 @@ mod native {
         if let Some(w) = app.get_webview_window(&label) {
             w.on_window_event(move |ev| match ev {
                 tauri::WindowEvent::Destroyed => {
-                    let ps = app2.state::<Painters>();
-                    let gone = ps.windows.lock().remove(&label);
-                    let failed = ps.failed.lock().remove(&label);
-                    if let Some(p) = gone.or(failed) {
+                    // On the main thread already: close it here, not later.
+                    if let Some(p) = super::take(&app2.state::<Painters>(), &label) {
                         p.gpu.close();
                     }
                 }
@@ -829,5 +879,28 @@ mod tests {
         assert!(failed.lock().is_empty());
         // Failed already, wherever it went: still Err.
         assert_eq!(settle_start(&failed, "main", true), Err(None));
+    }
+
+    /// host::closed takes a webview's painter out whether it was running or
+    /// had failed (waiting for a gpu_released that will never come), and
+    /// leaves every other webview's alone.
+    #[test]
+    fn a_closed_webview_leaves_neither_map_holding_its_painter() {
+        let running = Mutex::new(HashMap::from([
+            ("drawer-term".to_string(), "drawer"),
+            ("main".to_string(), "main"),
+        ]));
+        let failed = Mutex::new(HashMap::new());
+        assert_eq!(take_from(&running, &failed, "drawer-term"), Some("drawer"));
+        assert_eq!(take_from(&running, &failed, "drawer-term"), None);
+        failed
+            .lock()
+            .insert("drawer-term".to_string(), "failed drawer");
+        assert_eq!(
+            take_from(&running, &failed, "drawer-term"),
+            Some("failed drawer")
+        );
+        assert!(failed.lock().is_empty());
+        assert_eq!(running.lock().get("main"), Some(&"main"));
     }
 }
