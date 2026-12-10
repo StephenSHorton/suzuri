@@ -1,8 +1,10 @@
 //! rsz-gpu: paints rsz-term frames natively, under the page.
 //!
 //! The web page keeps everything it does today: keys, IME, the mouse,
-//! selection, the cursor, the input bar, images, menus and dialogs. Only the
-//! cells move: a native view sits *under* a see-through webview and paints
+//! selection, the input bar, images, menus and dialogs. Only the cells and
+//! the cursor drawn on them move (the cursor is blended with the cells, as
+//! the page's difference blend does, which the page can't do over cells it
+//! doesn't see): a native view sits *under* a see-through webview and paints
 //! every pane's cells with wgpu (Metal), at the display's refresh rate rather
 //! than the webview's requestAnimationFrame (60 Hz in WKWebView, even on a
 //! 120 Hz screen). Because the page is on top, nothing in it has to know
@@ -104,6 +106,11 @@ pub struct Style {
     pub page: [u8; 4],
     /// The selection wash over selected cells.
     pub selection: [u8; 4],
+    /// The block cursor's fill, blended by difference as the page's is
+    /// (--term-cursor-fill), and the cursor colour a hollow one is drawn
+    /// in (--term-cursor).
+    pub cursor_fill: [u8; 4],
+    pub cursor: [u8; 4],
     /// The font size, and the cell the page measured with it (the page's
     /// pointer maps clicks with these, so the grid must match them).
     pub px: f32,
@@ -120,7 +127,7 @@ pub struct Style {
 }
 
 /// Where a pane is on the page, in CSS pixels from the page's top left.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Place {
     pub id: u32,
     /// The pane's area to fill with the void colour, and to clip to: x, y,
@@ -128,6 +135,14 @@ pub struct Place {
     pub fill: [f32; 4],
     /// The top left of cell (0, 0).
     pub cells: [f32; 2],
+    /// The pane's border box (x, y, w, h), its corner radius and border
+    /// width: the page rounds the pane there, so the painter must not
+    /// show its square fill past the curve. A zero box rounds nothing.
+    pub frame: [f32; 4],
+    pub radius: f32,
+    pub border: f32,
+    /// Whether it is the focused pane (an unfocused pane's cursor is dim).
+    pub focused: bool,
 }
 
 pub(crate) struct PaneState {
@@ -759,6 +774,8 @@ mod tests {
             void: [0; 4],
             page: [0; 4],
             selection: [0; 4],
+            cursor_fill: [0; 4],
+            cursor: [0; 4],
             px: 12.0,
             cw: 7.0,
             ch: 14.0,
@@ -776,6 +793,8 @@ mod tests {
             void: [0; 4],
             page: [page, 0, 0, 255],
             selection: [0; 4],
+            cursor_fill: [0; 4],
+            cursor: [0; 4],
             px: 12.0,
             cw: 7.0,
             ch: 14.0,

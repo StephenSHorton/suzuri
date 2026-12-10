@@ -32,16 +32,26 @@ use objc2_core_text::{
 pub(crate) const BOLD: u8 = 1;
 pub(crate) const ITALIC: u8 = 2;
 
+/// A narrow glyph's room left of its cell, as a share of the slot: enough
+/// for an italic's descender (Gohu's sheared j leans about a quarter of its
+/// descent; Menlo Italic's j and f reach about 2 device pixels), leaving
+/// the rest of the pair for the italic top and bold strike on the right.
+pub(crate) fn pad(slot_w: u32) -> u32 {
+    (slot_w * 3).div_ceil(10)
+}
+
 /// The slant of a synthesised italic (WebKit's synthetic oblique is about
 /// 14 degrees; tan 14° ≈ 0.25), as x per y.
 const SLANT: f32 = 0.25;
 
 /// One cell in device pixels: the atlas slot (a glyph is drawn into a pair
 /// of slots, 2*slot.0 by slot.1), the page's cell size, font size and
-/// baseline, and the pixel ratio.
+/// baseline, the pixel ratio, and how far into the pair a narrow glyph's
+/// cell starts (room for ink left of it: an italic j's or f's tail).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cell {
     pub slot: (u32, u32),
+    pub pad: u32,
     pub cw: f32,
     pub ch: f32,
     pub px: f32,
@@ -228,9 +238,10 @@ impl Fonts {
         self.gohu.glyph_id(c).0 != 0
     }
 
-    /// Draw t with attrs into a pair of slots: narrow from the left one's
-    /// left edge (what overhangs its cell, as an italic's top does, goes on
-    /// into the right one, as the page's fillText does), wide across both.
+    /// Draw t with attrs into a pair of slots: narrow from cell.pad into the
+    /// left one (what overhangs its cell, as an italic's top does, goes on
+    /// into the right one, and its tail into the pad, as the page's
+    /// fillText does), wide across both.
     pub(crate) fn draw(&self, t: Text<'_>, attrs: u8, wide: bool, cell: &Cell) -> Ink {
         if is_emoji(t, wide) {
             let s = match t {
@@ -285,7 +296,9 @@ impl Fonts {
         let left = if wide {
             ((draw_w as f32 - b.width()) / 2.0).max(0.0) as i32
         } else {
-            (b.min.x.floor() as i32).max(0)
+            // At its own bearing, as fillText puts it: a negative one
+            // reaches into the pad.
+            cell.pad as i32 + (b.min.x.floor() as i32).max(-(cell.pad as i32))
         };
         let strike = if attrs & BOLD != 0 {
             cell.dpr.round().max(1.0) as i32
@@ -380,11 +393,14 @@ impl Fonts {
             CGContext::set_text_position(c, -width / 2.0, 0.0);
             unsafe { line.draw(&ctx) };
         } else {
-            CGContext::set_text_position(c, 0.0, baseline);
+            // A narrow glyph's cell starts pad pixels in, so a negative
+            // left bearing (an italic j's tail) has room.
+            let x0 = if wide { 0.0 } else { cell.pad as CGFloat };
+            CGContext::set_text_position(c, x0, baseline);
             unsafe { line.draw(&ctx) };
             if strike {
                 let dx = cell.dpr.round().max(1.0) as CGFloat;
-                CGContext::set_text_position(c, dx, baseline);
+                CGContext::set_text_position(c, x0 + dx, baseline);
                 unsafe { line.draw(&ctx) };
             }
         }
@@ -463,6 +479,7 @@ mod tests {
     fn cell() -> Cell {
         Cell {
             slot: (16, 34),
+            pad: pad(16),
             cw: 16.0,
             ch: 34.0,
             px: 28.0,

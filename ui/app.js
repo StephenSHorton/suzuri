@@ -198,8 +198,13 @@ function cssRgba(css) {
 function gpuStyle() {
   const st = styleState()
   const { cw, ch, base } = cellMetrics()
-  const page = getComputedStyle(document.documentElement).getPropertyValue("--color-background-body").trim() || st.void
-  return { void: cssRgba(st.void), page: cssRgba(page), selection: cssRgba(st.selection), px: st.font[1], cw, ch, base, dpr: window.devicePixelRatio || 1, face: st.font[3] || "", bundled: !!st.font[2] }
+  const root = getComputedStyle(document.documentElement)
+  const page = root.getPropertyValue("--color-background-body").trim() || st.void
+  // The cursor's colours, as style.css's .pane .cursor resolves them.
+  const text = root.getPropertyValue("--color-text-primary").trim() || "#c8c8d0"
+  const cursor = root.getPropertyValue("--term-cursor").trim() || text
+  const cursorFill = root.getPropertyValue("--term-cursor-fill").trim() || cursor
+  return { void: cssRgba(st.void), page: cssRgba(page), selection: cssRgba(st.selection), cursorFill: cssRgba(cursorFill), cursor: cssRgba(cursor), px: st.font[1], cw, ch, base, dpr: window.devicePixelRatio || 1, face: st.font[3] || "", bundled: !!st.font[2] }
 }
 // Each shown pane's place. A pane on a hidden tab has no box and is left
 // out. Pane bodies are watched for size changes as they come and go.
@@ -216,7 +221,15 @@ function gpuPanes() {
     const b = p.body.getBoundingClientRect()
     if (!b.width || !b.height) continue
     const c = p.canvas.getBoundingClientRect()
-    panes.push({ id: p.id, fill: [b.left, b.top, b.width, b.height], cells: [c.left, c.top] })
+    // The pane's rounded border box: the painter keeps its fill inside the
+    // curve, and dims the cursor of a pane without the focus.
+    const f = p.el.getBoundingClientRect()
+    const fs = getComputedStyle(p.el)
+    panes.push({
+      id: p.id, fill: [b.left, b.top, b.width, b.height], cells: [c.left, c.top],
+      frame: [f.left, f.top, f.width, f.height], radius: parseFloat(fs.borderTopLeftRadius) || 0,
+      border: parseFloat(fs.borderTopWidth) || 0, focused: p.el.classList.contains("focused"),
+    })
   }
   for (const el of gpuWatched) if (!seen.has(el)) { gpuWatched.delete(el); gpuResize?.unobserve(el) }
   return panes
@@ -1407,6 +1420,7 @@ function setFocus(p, force = false) {
   focused = p
   p.tab.focused = p
   for (const q of allPanes()) q.el.classList.toggle("focused", q === p)
+  gpuChanged() // the native painter dims an unfocused pane's cursor
   if (prev && prev !== p) prev.renderBar()
   p.renderBar()
   renderStrip()
