@@ -31,11 +31,41 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage", "CGAffineTransform"] }
 objc2-core-text = { version = "0.3", default-features = false, features = ["std", "CTFont", "CTFontTraits", "CTFontDescriptor", "CTFontManager", "CTLine", "CTRun", "CTStringAttributes", "objc2-core-graphics"] }
 
+# Windows: Direct3D 12 through wgpu, and a child window placed under the
+# WebView2 in its host window. The versions are the ones Tauri's WebView2
+# already pulls in (webview2-com 0.39, windows 0.62), so nothing is built
+# twice.
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "27", default-features = false, features = ["dx12", "wgsl"] }
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+ab_glyph = "0.2"
+raw-window-handle = "0.6"
+webview2-com = "0.39"
+# The user's face, its bold and italic, fallback, clusters and colour
+# emoji: laid out by DirectWrite and drawn by Direct2D into a WIC bitmap
+# (the bundled Gohu stays on ab_glyph).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-numerics = "0.3"
+
 [dev-dependencies]
 # Test frames come from rsz-term's own encoder, so the decoder can't drift
 # from the format.
 rsz-term = { path = "../term" }
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
+[target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
 # The headless proofs write PNGs when RSZ_GPU_PROOF names a directory.
 png = "0.18"

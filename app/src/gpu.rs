@@ -1,5 +1,6 @@
 //! Native painting: each window's panes are painted natively by rsz-gpu,
-//! under a see-through page, instead of on the page's canvases (macOS; on
+//! under a see-through page, instead of on the page's canvases (macOS and
+//! Windows; on
 //! by default, Settings › Look › Native painting turns it off, RSZ_PAINT
 //! overrides that, see [`mode`]). The page keeps its views in "external"
 //! paint mode, as with the paint worker: it measures cells, places its
@@ -12,8 +13,9 @@
 //! and whether it can be seen (gpu_visible).
 //!
 //! The painter is built with the `gpu-paint` cargo feature (default), on a
-//! macOS target only (build.rs's `gpu_paint` cfg), so Windows, Linux and a
-//! `--no-default-features` build link no wgpu. There RSZ_PAINT=gpu is logged
+//! macOS or Windows target only (build.rs's `gpu_paint` cfg), so Linux and
+//! a `--no-default-features` build link no wgpu. On macOS it sits under the
+//! WKWebView, on Windows under the WebView2 (rsz-gpu's mac.rs and win.rs). There RSZ_PAINT=gpu is logged
 //! once and the page paints as usual; the commands below stay registered
 //! and do nothing.
 //!
@@ -31,7 +33,7 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{State, Webview};
 
 /// This build has the native painter: the gpu-paint feature (default) on
-/// macOS (build.rs sets the `gpu_paint` cfg).
+/// macOS or Windows (build.rs sets the `gpu_paint` cfg).
 pub(crate) const AVAILABLE: bool = cfg!(gpu_paint);
 
 /// How a window's panes are painted, as the page's boot.paint: "gpu" (the
@@ -69,7 +71,7 @@ pub(crate) fn current_mode() -> &'static str {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             log::warn!(
-                "RSZ_PAINT=gpu: this build has no native painter (macOS, with the gpu-paint feature); the page paints"
+                "RSZ_PAINT=gpu: this build has no native painter (macOS or Windows, with the gpu-paint feature); the page paints"
             )
         });
     }
@@ -650,11 +652,14 @@ mod native {
         let (tx, rx) = std::sync::mpsc::channel::<Result<Gpu, String>>();
         webview
             .with_webview(move |pw| {
-                // On the main thread, with the WKWebView. Gpu::attach is
-                // all or nothing: on an error the window is as it was.
+                // On the main thread, with the WKWebView (macOS) or the
+                // WebView2's controller (Windows). Gpu::attach is all or
+                // nothing: on an error the window is as it was.
                 #[cfg(target_os = "macos")]
                 let r = unsafe { Gpu::attach(pw.inner(), font) };
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
+                let r = unsafe { Gpu::attach(pw.controller(), font) };
+                #[cfg(not(any(target_os = "macos", windows)))]
                 let r: Result<Gpu, String> = {
                     let _ = (pw, font);
                     Err("no native painter on this system".into())
@@ -693,6 +698,20 @@ mod native {
                 p.release();
             }
             return Err("the native painter failed as it started".into());
+        }
+        // Debug builds: RSZ_GPU_FAIL_MS=<ms> fails the painter that long
+        // after it starts, as a lost GPU would, to watch the window hand
+        // painting back to the page.
+        #[cfg(debug_assertions)]
+        if let Some(ms) = std::env::var("RSZ_GPU_FAIL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            let g = gpu.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                g.fail_now("forced by RSZ_GPU_FAIL_MS");
+            });
         }
         // The window: going away takes its painter with it; a resize or a
         // move to a screen with another backing scale gives the painter
@@ -833,7 +852,7 @@ mod tests {
     fn native_by_default_where_there_is_a_painter() {
         assert_eq!(mode(None, "native", true), "gpu");
         assert_eq!(mode(None, "page", true), "main");
-        // No painter in the build (Windows, Linux, --no-default-features).
+        // No painter in the build (Linux, --no-default-features).
         assert_eq!(mode(None, "native", false), "main");
         assert_eq!(mode(Some("gpu"), "page", false), "main");
     }
@@ -863,10 +882,13 @@ mod tests {
     }
 
     #[test]
-    fn the_painter_is_in_mac_builds_only() {
+    fn the_painter_is_in_mac_and_windows_builds_only() {
         assert_eq!(
             AVAILABLE,
-            cfg!(all(target_os = "macos", feature = "gpu-paint"))
+            cfg!(all(
+                any(target_os = "macos", windows),
+                feature = "gpu-paint"
+            ))
         );
     }
 }

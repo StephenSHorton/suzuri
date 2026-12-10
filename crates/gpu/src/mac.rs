@@ -64,6 +64,35 @@ pub(crate) struct View {
 pub(crate) struct Target(pub NonNull<c_void>);
 unsafe impl Send for Target {}
 
+impl Target {
+    /// The view, for wgpu's surface.
+    pub(crate) fn surface_target(&self) -> wgpu::SurfaceTargetUnsafe {
+        use raw_window_handle::*;
+        wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
+            raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(self.0)),
+        }
+    }
+}
+
+/// wgpu's backend here.
+pub(crate) const BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
+
+/// wgpu's options here: the defaults.
+pub(crate) fn backend_options() -> wgpu::BackendOptions {
+    wgpu::BackendOptions::default()
+}
+
+/// Run the calling (render) thread as user-interactive: at the default
+/// priority macOS lets it stall for 100-300 ms while the app is in the
+/// background.
+pub(crate) fn boost_thread() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos: u32, rel: i32) -> i32;
+    }
+    unsafe { pthread_set_qos_class_self_np(0x21, 0) };
+}
+
 impl View {
     /// Put a plain layer-backed NSView under `webview`, the same size. The
     /// webview still paints its background until see_through.
