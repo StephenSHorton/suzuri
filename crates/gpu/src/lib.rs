@@ -741,6 +741,14 @@ impl Gpu {
         }
     }
 
+    /// Stop the painter for good now, as a GPU error would (see
+    /// [`Gpu::on_failed`]): for tests, and the app's debug-build
+    /// RSZ_GPU_FAIL_MS. Any thread.
+    #[doc(hidden)]
+    pub fn fail_now(&self, why: &str) {
+        self.sh.fail(why.into());
+    }
+
     /// Why the painter stopped for good, if it has (see [`Gpu::on_failed`]).
     pub fn failed(&self) -> Option<String> {
         self.sh.st.lock().failed.clone()

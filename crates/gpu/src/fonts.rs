@@ -15,8 +15,8 @@
 //! Cell size and baseline are never taken from a face: they are the page's
 //! (Style cw, ch, base), so the page's cursor and selection line up.
 
-use crate::ink::{classify, gohu_glyph, gohu_has, load_gohu};
 pub(crate) use crate::ink::{BOLD, Cell, ITALIC, Ink, SLANT, Text, is_emoji};
+use crate::ink::{classify, gohu_glyph, gohu_has, load_gohu};
 use ab_glyph::FontVec;
 use objc2_core_foundation::{
     CFAttributedString, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGAffineTransform,
@@ -166,11 +166,7 @@ impl Fonts {
     /// into the right one, as the page's fillText does), wide across both.
     pub(crate) fn draw(&self, t: Text<'_>, attrs: u8, wide: bool, cell: &Cell) -> Ink {
         if is_emoji(t, wide) {
-            let s = match t {
-                Text::Char(c) => c.to_string(),
-                Text::Cluster(s) => s.to_string(),
-            };
-            return self.core_text(&s, &self.emoji, false, true, wide, cell);
+            return self.core_text(&t.string(), &self.emoji, false, true, wide, cell);
         }
         match t {
             Text::Char(c) => {

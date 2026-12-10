@@ -33,6 +33,7 @@ import { layoutOf, restorePlan } from "./kept_layout.js"
 // The bundled face's built path, for the gpu painter (app/src/gpu.rs).
 import gohuUrl from "./view/fonts/GohuFontuni14NerdFontMono-Regular.ttf?url"
 import { gpuSyncer } from "./gpu_sync.js"
+import { paintSwitch } from "./paint_switch.js"
 import { preamble, resumeCommand, savedPlan } from "./restore_session.js"
 const { invoke, Channel } = window.__TAURI__.core
 const log = (...a) => invoke("ui_log", { line: a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ") })
@@ -178,6 +179,11 @@ function startWorker(boot) {
 // it back on applies to new windows: each pane holds its painter from when
 // it opened.
 let gpu = false
+// Settings › Look › Native painting turned off: this window's painter steps
+// aside, once it has started if it was still starting (paint_switch.js).
+// gpu_stop decides by the value just saved, not by re-reading the file;
+// Rust says no while RSZ_PAINT=gpu.
+const paintSw = paintSwitch((paint) => invoke("gpu_stop", { paint }).catch((err) => log("gpu_stop", String(err))))
 let gpuSync = null // gpu_sync.js's syncer, while the painter runs
 const gpuStops = [] // what startGpu set up, undone by stopGpu
 let gpuCtx = null
@@ -331,6 +337,7 @@ async function stopGpu(reason, off = false) {
   if (!gpu) return
   log(off ? "gpu painter off, the page paints:" : "gpu painter failed, the page paints:", reason)
   gpu = false
+  paintSw.ended()
   undoGpu()
   const panes = everyPane()
   for (const p of panes) p.view.paintHere((c) => (p.screen = new Screen(c, window.devicePixelRatio || 1)))
@@ -1585,9 +1592,8 @@ function openSettings() {
 
 window.addEventListener("rsz:config", (e) => {
   settingsCfg = e.detail
-  // Native painting turned off (here, in another window or by hand): this
-  // window's painter steps aside. Rust says no while RSZ_PAINT=gpu.
-  if (gpu && settingsCfg?.paint === "page") invoke("gpu_stop").catch((err) => log("gpu_stop", String(err)))
+  // Native painting turned off (here, in another window or by hand).
+  paintSw.config(settingsCfg)
 })
 
 // ---- keys: each pane's view takes its keys, IME and pastes (ui/view),
@@ -1852,6 +1858,8 @@ async function start() {
   // With the gpu painter, frames go to it and never come here.
   bootWs = boot.ws
   if (boot.paint === "gpu") gpu = await startGpu()
+  // Turned off while it started: it steps aside now.
+  if (gpu) paintSw.started()
   if (!gpu && boot.paint === "worker" && canWorker) await startWorker(boot)
   else if (!gpu && boot.ws) connectFrames(boot.ws)
   log("paint:", gpu ? "gpu" : worker ? "worker" : "main", "transport:", boot.ws ? "socket" : "channel")

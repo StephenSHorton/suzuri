@@ -58,13 +58,20 @@ export function foldOutside(snap, cfg, outside, asked = {}) {
   return next
 }
 
+// Keys Cancel never puts back. The window frame saves itself meanwhile.
+// Native painting (`paint`) takes effect when it is switched: turned off,
+// each window's painter steps aside at once, and turning it back on applies
+// to new windows only, so putting it back would leave the switch saying On
+// over a window the page paints.
+export const KEPT_ON_CANCEL = ["window", "paint"]
+
 // What Cancel saves to put back the settings from when the screen opened:
-// only the keys that differ now, and never the window frame (it saves
-// itself meanwhile). null when nothing differs.
+// only the keys that differ now, never those in KEPT_ON_CANCEL. null when
+// nothing differs.
 export function restorePatch(snap, cfg) {
   const patch = {}
   for (const k of Object.keys(snap || {})) {
-    if (k === "window") continue
+    if (KEPT_ON_CANCEL.includes(k)) continue
     if (JSON.stringify(snap[k]) !== JSON.stringify(cfg?.[k])) patch[k] = structuredClone(snap[k])
   }
   return Object.keys(patch).length ? patch : null

@@ -77,6 +77,15 @@ pub(crate) fn current_mode() -> &'static str {
     mode(env.as_deref(), setting, AVAILABLE)
 }
 
+/// Whether a window's painter steps aside for `paint`, the setting the page
+/// just saved ("native" or "page"): when painting is then not native.
+/// RSZ_PAINT (`env`) still wins, as in [`mode`]. Decided from the saved
+/// value, never by re-reading the settings file, so a file that cannot be
+/// read (its default is native) cannot keep the painter on.
+pub(crate) fn steps_aside(env: Option<&str>, paint: &str, available: bool) -> bool {
+    mode(env, paint, available) != "gpu"
+}
+
 /// The native painter, now (see [`current_mode`]).
 pub(crate) fn wanted() -> bool {
     current_mode() == "gpu"
@@ -376,15 +385,16 @@ pub(crate) async fn gpu_start(
 }
 
 /// Native painting was turned off (Settings › Look, here or in another
-/// window or program): this window's painter steps aside and the page
+/// window or program; `paint` is the value the page was just given, see
+/// [`steps_aside`]): this window's painter steps aside and the page
 /// paints again, through the same hand-back as a failure (gpu-failed with
 /// `off`, then gpu_released). True when it did; false when painting is
 /// still native (RSZ_PAINT=gpu wins over the setting) or there was no
 /// painter. Turning it back on takes a new window: each open pane holds
 /// its painter from when it opened.
 #[tauri::command]
-pub(crate) fn gpu_stop(app: tauri::AppHandle, webview: Webview) -> bool {
-    if wanted() {
+pub(crate) fn gpu_stop(app: tauri::AppHandle, webview: Webview, paint: String) -> bool {
+    if !steps_aside(env_paint().as_deref(), &paint, AVAILABLE) {
         return false;
     }
     #[cfg(gpu_paint)]
@@ -667,6 +677,20 @@ mod native {
             }
             return Err("the native painter failed as it started".into());
         }
+        // Debug builds: RSZ_GPU_FAIL_MS=<ms> fails the painter that long
+        // after it starts, as a lost GPU would, to watch the window hand
+        // painting back to the page.
+        #[cfg(debug_assertions)]
+        if let Some(ms) = std::env::var("RSZ_GPU_FAIL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            let g = gpu.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                g.fail_now("forced by RSZ_GPU_FAIL_MS");
+            });
+        }
         // The window: going away takes its painter with it; a resize or a
         // move to a screen with another backing scale gives the painter
         // its new surface size at once (the page's layout key covers the
@@ -790,6 +814,18 @@ mod tests {
     }
 
     #[test]
+    fn turned_off_steps_aside_by_the_saved_value() {
+        // The page's saved value decides, whatever the file says now.
+        assert!(steps_aside(None, "page", true));
+        assert!(!steps_aside(None, "native", true));
+        // RSZ_PAINT=gpu still wins over the setting.
+        assert!(!steps_aside(Some("gpu"), "page", true));
+        assert!(steps_aside(Some("page"), "native", true));
+        // No painter in the build: nothing to keep.
+        assert!(steps_aside(None, "native", false));
+    }
+
+    #[test]
     fn rsz_paint_overrides_the_setting() {
         assert_eq!(mode(Some("gpu"), "page", true), "gpu");
         assert_eq!(mode(Some("page"), "native", true), "main");
@@ -805,7 +841,10 @@ mod tests {
     fn the_painter_is_in_mac_and_windows_builds_only() {
         assert_eq!(
             AVAILABLE,
-            cfg!(all(any(target_os = "macos", windows), feature = "gpu-paint"))
+            cfg!(all(
+                any(target_os = "macos", windows),
+                feature = "gpu-paint"
+            ))
         );
     }
 }

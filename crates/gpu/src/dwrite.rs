@@ -21,8 +21,8 @@
 //! Cell size and baseline are never taken from a face: they are the page's
 //! (Style cw, ch, base), so the page's cursor and selection line up.
 
-use crate::ink::{classify, gohu_glyph, gohu_has, load_gohu};
 pub(crate) use crate::ink::{BOLD, Cell, ITALIC, Ink, Text, is_emoji};
+use crate::ink::{classify, gohu_glyph, gohu_has, load_gohu};
 use ab_glyph::FontVec;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -187,8 +187,9 @@ impl Fonts {
             )
         }
         .map_err(e("a glyph bitmap"))?;
-        let d2: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-            .map_err(e("Direct2D"))?;
+        let d2: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                .map_err(e("Direct2D"))?;
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -387,10 +388,9 @@ mod tests {
         let family = unsafe { fonts.GetFontFamily(i) }.unwrap();
         for a in [BOLD, ITALIC, BOLD | ITALIC] {
             let (weight, style) = look(a);
-            let f = unsafe {
-                family.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style)
-            }
-            .unwrap();
+            let f =
+                unsafe { family.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style) }
+                    .unwrap();
             // A real face, not one DirectWrite made up.
             assert_eq!(unsafe { f.GetSimulations() }.0, 0, "attrs {a}");
             assert_eq!(unsafe { f.GetWeight() }, weight, "attrs {a}");

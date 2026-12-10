@@ -30,10 +30,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetWindowThreadProcessId,
-    HTTRANSPARENT, HWND_BOTTOM, IsWindow, PostMessageW, RegisterClassExW, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE,
-    WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED,
-    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_VISIBLE,
+    HTTRANSPARENT, HWND_BOTTOM, IsWindow, PostMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE, WM_ERASEBKGND,
+    WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE,
+    WS_EX_TRANSPARENT, WS_VISIBLE,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -362,10 +362,10 @@ impl View {
             ctl.take()
         };
         let drew = self.drew.lock().take();
-        if let Some(c) = ctl.as_ref().and_then(|c| c.get()) {
-            if let (Some(drew), Ok(c2)) = (drew, c.cast::<ICoreWebView2Controller2>()) {
-                let _ = unsafe { c2.SetDefaultBackgroundColor(drew) };
-            }
+        if let (Some(c), Some(drew)) = (ctl.as_ref().and_then(|c| c.get()), drew)
+            && let Ok(c2) = c.cast::<ICoreWebView2Controller2>()
+        {
+            let _ = unsafe { c2.SetDefaultBackgroundColor(drew) };
         }
         drop(ctl);
         let view = self.view.lock().take()?;
