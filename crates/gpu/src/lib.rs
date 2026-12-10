@@ -40,7 +40,12 @@
 //! nothing were drawn, and the hook set with [`Gpu::on_failed`] runs, so the
 //! app can hand painting back to the page.
 //!
-//! macOS and Windows (build.rs's `painter` cfg); elsewhere [`Gpu::attach`]
+//! The `tauri` feature adds [`host`]: the Tauri side of all this (the
+//! commands the page calls, each window's painter, frame routing), which
+//! Suzuri registers and another Tauri app can too.
+//!
+//! macOS and Windows with the `native` feature (default; build.rs's
+//! `painter` cfg); elsewhere [`Gpu::attach`]
 //! says so and the app keeps painting in the page. The decoder ([`grid`])
 //! builds everywhere.
 
@@ -52,18 +57,21 @@ mod fonts;
 pub mod grid;
 #[cfg(painter)]
 mod ink;
-#[cfg(target_os = "macos")]
+#[cfg(all(painter, target_os = "macos"))]
 mod mac;
 #[cfg(painter)]
 mod render;
-#[cfg(windows)]
+#[cfg(all(painter, windows))]
 mod win;
 
 /// The system's view under the page.
-#[cfg(target_os = "macos")]
+#[cfg(all(painter, target_os = "macos"))]
 use mac as platform;
-#[cfg(windows)]
+#[cfg(all(painter, windows))]
 use win as platform;
+
+#[cfg(feature = "tauri")]
+pub mod host;
 
 use parking_lot::{Condvar, Mutex, ReentrantMutex};
 use std::cell::Cell;
@@ -502,7 +510,7 @@ impl Gpu {
     ///
     /// # Safety
     /// `webview` must point to a live WKWebView in a window.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(painter, target_os = "macos"))]
     pub unsafe fn attach(webview: *mut std::ffi::c_void, font: Vec<u8>) -> Result<Gpu, String> {
         let sh = Gpu::shared();
         let (view, target) = unsafe { mac::View::under(webview)? };
@@ -535,7 +543,7 @@ impl Gpu {
     /// # Safety
     /// None beyond the controller being live, which holding it ensures; it
     /// is unsafe only to match the macOS attach.
-    #[cfg(windows)]
+    #[cfg(all(painter, windows))]
     pub unsafe fn attach(
         controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
         font: Vec<u8>,

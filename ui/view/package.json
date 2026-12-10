@@ -1,6 +1,6 @@
 {
   "name": "suzuri-view",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "suzuri's terminal view: paints rsz-term frames and turns input into bytes, with no Tauri; its pane-tree rules; and suzuri's Settings window and command palette for React + Astryx hosts.",
   "license": "MIT",
   "type": "module",
@@ -17,12 +17,14 @@
     "./tab_rules.js": { "types": "./tab_rules.d.ts", "default": "./tab_rules.js" },
     "./settings_rules.js": { "types": "./settings_rules.d.ts", "default": "./settings_rules.js" },
     "./palette_rules.js": { "types": "./palette_rules.d.ts", "default": "./palette_rules.js" },
+    "./gpu_sync.js": { "types": "./gpu_sync.d.ts", "default": "./gpu_sync.js" },
+    "./paint_switch.js": { "types": "./paint_switch.d.ts", "default": "./paint_switch.js" },
     "./settings": { "types": "./settings.d.ts", "default": "./dist/settings.js" },
     "./palette": { "types": "./palette.d.ts", "default": "./dist/palette.js" },
     "./fonts/*": "./fonts/*",
     "./package.json": "./package.json"
   },
-  "files": ["*.js", "*.d.ts", "view.css", "fonts", "dist", "README.md"],
+  "files": ["*.js", "*.d.ts", "view.css", "fonts", "dist", "README.md", "CHANGELOG.md", "NATIVE_PAINT.md"],
   "sideEffects": ["./view.css"],
   "scripts": { "prepack": "node build.mjs" },
   "peerDependencies": {

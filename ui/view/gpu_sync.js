@@ -1,9 +1,11 @@
-// Native painting (app/src/gpu.rs): what the page tells the native painter,
-// sent only when it changes and only when something could have changed it.
-// No polling: app.js calls schedule() from the events that move or restyle
-// panes (resize observers, the html element's attributes, a pixel-ratio
-// change, render(), a pane getting its id, a font refit, a style change),
-// and the next animation frame reads the look and every pane's place once.
+// Native painting (rsz-gpu's host, NATIVE_PAINT.md): what the page tells
+// the native painter, sent only when it changes and only when something
+// could have changed it. No polling: the host page calls schedule() from
+// the events that move or restyle panes (resize observers, the html
+// element's attributes, a pixel-ratio change, a render, a pane getting its
+// id, a font refit, a style change), and the next animation frame reads
+// the look and every pane's place once. No Tauri: `send` makes the calls
+// (gpu_style, gpu_layout).
 
 // The layout key: the panes' places, the page's height and its pixel
 // ratio (a move to a screen with another backing scale must reach the

@@ -13,13 +13,12 @@ path = "src/main.rs"
 [features]
 # Native pane painting with wgpu (macOS and Windows; app/src/gpu.rs), on by
 # default. Settings › Look › Native painting turns it off at run time;
-# RSZ_PAINT (gpu, page, worker) overrides that for benches. rsz-gpu is a
-# macOS and Windows dependency, so on Linux the feature is on but builds
-# nothing: build.rs sets the `gpu_paint` cfg only for a macOS or Windows
-# target, and the code checks that cfg, not the feature.
+# RSZ_PAINT (gpu, page, worker) overrides that for benches. It turns on
+# rsz-gpu's `native` feature, which builds the painter only for a macOS or
+# Windows target, so on Linux the feature is on but builds nothing.
 # `--no-default-features` leaves it out there too.
 default = ["gpu-paint"]
-gpu-paint = ["dep:rsz-gpu"]
+gpu-paint = ["rsz-gpu/native"]
 
 [build-dependencies]
 tauri-build = { workspace = true }
@@ -45,11 +44,10 @@ tauri-plugin-updater = "2"
 log = "0.4"
 # Desktop notice cards (notices.rs); the lib is `toast`.
 rust-toast = { git = "https://github.com/StephenSHorton/rust-toast", tag = "v0.6.0" }
-
-[target.'cfg(any(target_os = "macos", windows))'.dependencies]
-# Native pane painting (gpu.rs), with the gpu-paint feature: macOS and
-# Windows, so Linux builds link no wgpu.
-rsz-gpu = { path = "../crates/gpu", optional = true }
+# Native pane painting (gpu.rs): rsz-gpu's host half (the gpu_* commands)
+# everywhere; the painter itself, its `native` feature, with gpu-paint, and
+# only on macOS and Windows, so Linux builds link no wgpu.
+rsz-gpu = { path = "../crates/gpu", default-features = false, features = ["tauri"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

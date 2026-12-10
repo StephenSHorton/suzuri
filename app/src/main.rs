@@ -1529,7 +1529,7 @@ fn main() {
         })
         .manage(bridge)
         .manage(panes)
-        .manage(gpu::Painters::default())
+        .manage(gpu::Painters::new(gpu::policy()))
         .manage(update::Pending::default())
         .manage(caffeine::new())
         .invoke_handler(tauri::generate_handler![
@@ -1546,13 +1546,13 @@ fn main() {
             pane_focus,
             pane_ack,
             pane_redraw,
-            gpu::gpu_start,
-            gpu::gpu_style,
-            gpu::gpu_layout,
-            gpu::gpu_visible,
-            gpu::gpu_painted_seen,
-            gpu::gpu_released,
-            gpu::gpu_stop,
+            rsz_gpu::host::gpu_start,
+            rsz_gpu::host::gpu_style,
+            rsz_gpu::host::gpu_layout,
+            rsz_gpu::host::gpu_visible,
+            rsz_gpu::host::gpu_painted_seen,
+            rsz_gpu::host::gpu_released,
+            rsz_gpu::host::gpu_stop,
             pane_close,
             pane_select,
             pane_copy,

@@ -32,8 +32,8 @@ import { showHud, hideHud } from "./chrome/Hud.jsx"
 import { layoutOf, restorePlan } from "./kept_layout.js"
 // The bundled face's built path, for the gpu painter (app/src/gpu.rs).
 import gohuUrl from "./view/fonts/GohuFontuni14NerdFontMono-Regular.ttf?url"
-import { gpuSyncer } from "./gpu_sync.js"
-import { paintSwitch } from "./paint_switch.js"
+import { gpuSyncer } from "./view/gpu_sync.js"
+import { paintSwitch } from "./view/paint_switch.js"
 import { preamble, resumeCommand, savedPlan } from "./restore_session.js"
 const { invoke, Channel } = window.__TAURI__.core
 const log = (...a) => invoke("ui_log", { line: a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ") })
