@@ -78,6 +78,11 @@ impl Target {
 /// wgpu's backend here.
 pub(crate) const BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
 
+/// wgpu's options here: the defaults.
+pub(crate) fn backend_options() -> wgpu::BackendOptions {
+    wgpu::BackendOptions::default()
+}
+
 /// Run the calling (render) thread as user-interactive: at the default
 /// priority macOS lets it stall for 100-300 ms while the app is in the
 /// background.

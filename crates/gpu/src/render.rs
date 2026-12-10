@@ -1042,6 +1042,7 @@ fn check(errors: &Errors) -> Result<(), String> {
 pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<(), String> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: platform::BACKENDS,
+        backend_options: platform::backend_options(),
         ..Default::default()
     });
     let target = target.surface_target();

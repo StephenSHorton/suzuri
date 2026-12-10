@@ -12,7 +12,7 @@
 //! there beyond leaving the pane bodies unpainted.
 //!
 //! The view under the page is per system: an NSView under the WKWebView
-//! (`mac.rs`), or a child window under the WebView2 in its host window
+//! (`mac.rs`), or a DirectComposition visual behind the WebView2's windows
 //! (`win.rs`). So are the faces: CoreText (`fonts.rs`) or DirectWrite
 //! (`dwrite.rs`), with the bundled Gohu drawn the same everywhere
 //! (`ink.rs`).
@@ -349,7 +349,7 @@ impl Shared {
             return;
         }
         drop(r);
-        drop(view);
+        // view goes here, after the lock.
     }
 
     /// The render thread has spawned.
@@ -360,12 +360,12 @@ impl Shared {
     /// The render thread is done with its surface: a view waiting on it
     /// goes (its release sent to the main thread).
     pub(crate) fn render_ended(&self) {
-        let view = {
+        // Taken under the lock, let go after it, as this returns.
+        let _view = {
             let mut r = self.render.lock();
             r.ended = true;
             r.view.take()
         };
-        drop(view);
     }
 }
 

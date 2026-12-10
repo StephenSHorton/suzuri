@@ -1,15 +1,23 @@
-//! The native window under the webview, on Windows: what `mac.rs` does with
-//! an NSView under the WKWebView.
+//! The painter under the webview, on Windows: what `mac.rs` does with an
+//! NSView under the WKWebView.
 //!
 //! Tauri (wry) hosts the WebView2 in a child window of the app's window
-//! (its `WRY_WEBVIEW` container); WebView2's own windows sit in it. The
-//! painter adds one more child window to that container, the same size as
-//! the webview and at the bottom of the container's children, and draws
-//! into it with Direct3D 12 (a flip-model swap chain). With the webview's
-//! default background made transparent, the desktop compositor shows the
-//! painter wherever the page leaves itself clear, as macOS does with a
-//! see-through WKWebView. The painter's window never takes input: it is
-//! disabled and transparent to hit tests, so every click lands on the page.
+//! (its `WRY_WEBVIEW` container). In it sit WebView2's host window (in this
+//! process) and, in that, Chromium's own window (in the browser process).
+//! The painter draws with Direct3D 12 into a DirectComposition visual that
+//! the container shows behind its children (wgpu's `DxgiFromVisual` swap
+//! chain, made on the container). With the webview's default background
+//! made transparent, the compositor shows the painter wherever the page
+//! leaves itself clear, as macOS does with a see-through WKWebView.
+//!
+//! The catch: Windows shows a window's behind-the-children visual only where
+//! no child window covers it, and the WebView2 host covers all of it; the
+//! window's own (GDI) surface shows through the page instead. A child marked
+//! `WS_EX_TRANSPARENT` does not cut the visual out, so the painter marks the
+//! container's children so while it draws, and puts their style back when
+//! it is removed. Hit-testing does not change: clicks still reach the page.
+//! A child window of the painter's own would not do: one under the webview
+//! is cut out the same way.
 //!
 //! Window calls are made on the thread that owns the windows (the app's
 //! main thread); the render thread only ever touches the swap chain.
@@ -17,31 +25,35 @@
 use parking_lot::Mutex;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroIsize;
-use std::sync::OnceLock;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, ICoreWebView2Controller, ICoreWebView2Controller2,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ValidateRect;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetWindowThreadProcessId,
-    HTTRANSPARENT, HWND_BOTTOM, IsWindow, PostMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE, WM_ERASEBKGND,
-    WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE,
-    WS_EX_TRANSPARENT, WS_VISIBLE,
+    GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowLongPtrW, SetWindowPos, WS_EX_TRANSPARENT,
 };
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::Interface;
 
 /// wgpu's backend here.
 pub(crate) const BACKENDS: wgpu::Backends = wgpu::Backends::DX12;
 
-/// The painter's window class.
-const CLASS: PCWSTR = w!("RszGpuView");
+/// wgpu's options here: swap chains made from a DirectComposition visual on
+/// the window (behind its children), not from the window itself.
+pub(crate) fn backend_options() -> wgpu::BackendOptions {
+    wgpu::BackendOptions {
+        dx12: wgpu::Dx12BackendOptions {
+            presentation_system: wgpu::wgt::Dx12SwapchainKind::DxgiFromVisual,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
 
 /// Run the calling (render) thread above normal priority: the painter is
 /// what you look at while you type.
@@ -71,40 +83,10 @@ fn owns(h: HWND) -> bool {
     unsafe { GetWindowThreadProcessId(h, None) == GetCurrentThreadId() }
 }
 
-/// Whether h is still one of the painter's windows (a handle can be
-/// reused once its window is gone, as when the app's window closes first).
-fn ours(h: HWND) -> bool {
-    if !unsafe { IsWindow(Some(h)) }.as_bool() {
-        return false;
-    }
-    let mut name = [0u16; 32];
-    let n = unsafe { GetClassNameW(h, &mut name) } as usize;
-    let want = unsafe { CLASS.as_wide() };
-    name.get(..n) == Some(want)
-}
-
-/// The painter's window, which only its owner thread may destroy. Dropped
-/// there it is destroyed at once; dropped on another thread (the render
-/// thread, as it ends), it is asked to close, which its owner does.
-pub(crate) struct MainOnly(Hwnd);
-
-impl Drop for MainOnly {
-    fn drop(&mut self) {
-        let h = self.0.get();
-        if !ours(h) {
-            return; // gone with the app's window
-        }
-        unsafe {
-            if owns(h) {
-                let _ = DestroyWindow(h);
-            } else {
-                // DefWindowProc answers WM_CLOSE with DestroyWindow, on the
-                // window's own thread.
-                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-        }
-    }
-}
+/// What the owner thread is left to let go of once the render thread stops
+/// presenting. On Windows nothing: the composition visual goes with the
+/// render thread's surface, and remove has already put the windows back.
+pub(crate) struct MainOnly;
 
 /// The WebView2 controller, a single-threaded COM object: used and released
 /// only on its owner thread. Dropped anywhere else its reference is kept
@@ -132,22 +114,22 @@ impl Drop for Ctl {
     }
 }
 
-/// The painter's window and the WebView2 it sits under. Both are held
-/// until [`View::remove`], which lets go of them on the owner thread: the
-/// webview is never called after it is gone. Every window call is on the
-/// owner thread.
+/// The webview the painter sits under, and what it changed there to show
+/// through: held until [`View::remove`], which puts it all back on the
+/// owner thread. The webview is never called after it is gone.
 pub(crate) struct View {
-    /// The painter's window; taken by remove, for the painter to destroy
-    /// once the render thread no longer presents into it.
-    view: Mutex<Option<MainOnly>>,
+    /// The webview's container: the painter's visual is behind its children.
+    host: Hwnd,
     ctl: Mutex<Option<Ctl>>,
     /// The webview's default background before see_through, to put back.
     drew: Mutex<Option<COREWEBVIEW2_COLOR>>,
-    /// Where the painter's window was last put in its parent: x, y, w, h.
-    placed: Mutex<(i32, i32, i32, i32)>,
+    /// The container's children marked WS_EX_TRANSPARENT, each with whether
+    /// it already was (then it is left so).
+    marked: Mutex<Vec<(Hwnd, bool)>>,
 }
 
-/// What the renderer draws into: the painter's window, for wgpu.
+/// What the renderer draws into: the webview's container, for wgpu (which
+/// makes the composition visual on it).
 pub(crate) struct Target(isize);
 
 impl Target {
@@ -162,54 +144,47 @@ impl Target {
     }
 }
 
-/// The painter's window procedure: never painted by GDI, never hit.
-unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        // Clicks fall through to the windows beneath (the page is above
-        // it anyway, but a gap must never swallow one).
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        // The swap chain draws it: GDI never clears or paints it.
-        WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            let _ = unsafe { ValidateRect(Some(h), None) };
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
-    }
-}
-
-/// Register the painter's window class, once per process.
-fn register() -> Result<(), String> {
-    static DONE: OnceLock<Result<(), String>> = OnceLock::new();
-    DONE.get_or_init(|| {
-        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.map_err(|e| e.to_string())?;
-        let class = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(proc),
-            hInstance: module.into(),
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
-        if unsafe { RegisterClassExW(&class) } == 0 {
-            return Err(format!(
-                "registering the painter's window: {}",
-                windows::core::Error::from_thread()
-            ));
-        }
-        Ok(())
-    })
-    .clone()
-}
-
 fn bounds(c: &ICoreWebView2Controller) -> Option<(i32, i32, i32, i32)> {
     let mut b = RECT::default();
     unsafe { c.Bounds(&mut b) }.ok()?;
     Some((b.left, b.top, b.right - b.left, b.bottom - b.top))
 }
 
+/// The direct children of window h.
+fn children(h: HWND) -> Vec<HWND> {
+    let mut out = Vec::new();
+    let mut next = unsafe { GetWindow(h, GW_CHILD) }.ok();
+    while let Some(c) = next.filter(|c| !c.is_invalid()) {
+        out.push(c);
+        next = unsafe { GetWindow(c, GW_HWNDNEXT) }.ok();
+    }
+    out
+}
+
+/// Set or clear WS_EX_TRANSPARENT on window h.
+fn set_transparent(h: HWND, on: bool) {
+    let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
+    let flag = WS_EX_TRANSPARENT.0 as isize;
+    let want = if on { ex | flag } else { ex & !flag };
+    if want != ex {
+        unsafe {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, want);
+            let _ = SetWindowPos(
+                h,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
 impl View {
-    /// Put a window under the webview that `controller` hosts, the same
-    /// size. The webview still paints its background until see_through.
+    /// The painter's place under the webview that `controller` hosts. The
+    /// webview still paints its background until see_through.
     pub(crate) fn under(controller: ICoreWebView2Controller) -> Result<(View, Target), String> {
         let mut host = HWND::default();
         unsafe { controller.ParentWindow(&mut host) }
@@ -220,52 +195,34 @@ impl View {
         if !owns(host) {
             return Err("the painter must be attached on the webview's thread".into());
         }
-        let (x, y, w, h) = bounds(&controller).ok_or("the webview's bounds")?;
-        register()?;
-        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.map_err(|e| e.to_string())?;
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                CLASS,
-                PCWSTR::null(),
-                WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS,
-                x,
-                y,
-                w.max(1),
-                h.max(1),
-                Some(host),
-                None,
-                Some(module.into()),
-                None,
-            )
+        bounds(&controller).ok_or("the webview's bounds")?;
+        let view = View {
+            host: Hwnd::new(host),
+            ctl: Mutex::new(Some(Ctl {
+                c: ManuallyDrop::new(controller),
+                owner: unsafe { GetCurrentThreadId() },
+            })),
+            drew: Mutex::new(None),
+            marked: Mutex::new(Vec::new()),
+        };
+        view.mark();
+        Ok((view, Target(host.0 as isize)))
+    }
+
+    /// Mark every child of the container WS_EX_TRANSPARENT, so none cuts
+    /// the painter's visual out (one WebView2 makes later included).
+    /// Owner thread only.
+    fn mark(&self) {
+        let mut marked = self.marked.lock();
+        for c in children(self.host.get()) {
+            let h = Hwnd::new(c);
+            if marked.iter().any(|(m, _)| *m == h) {
+                continue;
+            }
+            let ex = unsafe { GetWindowLongPtrW(c, GWL_EXSTYLE) };
+            marked.push((h, ex & WS_EX_TRANSPARENT.0 as isize != 0));
+            set_transparent(c, true);
         }
-        .map_err(|e| format!("the painter's window: {e}"))?;
-        // Under the webview's own windows.
-        let view = MainOnly(Hwnd::new(hwnd));
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                Some(HWND_BOTTOM),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-        }
-        .map_err(|e| format!("placing the painter's window: {e}"))?;
-        Ok((
-            View {
-                view: Mutex::new(Some(view)),
-                ctl: Mutex::new(Some(Ctl {
-                    c: ManuallyDrop::new(controller),
-                    owner: unsafe { GetCurrentThreadId() },
-                })),
-                drew: Mutex::new(None),
-                placed: Mutex::new((x, y, w, h)),
-            },
-            Target(hwnd.0 as isize),
-        ))
     }
 
     /// WebView2's default background (Tauri's backgroundColor) would cover
@@ -297,13 +254,21 @@ impl View {
             G: 0,
             B: 0,
         };
-        unsafe { c2.SetDefaultBackgroundColor(clear) }.map_err(|e| e.to_string())
+        unsafe { c2.SetDefaultBackgroundColor(clear) }.map_err(|e| e.to_string())?;
+        let mut now = COREWEBVIEW2_COLOR::default();
+        let _ = unsafe { c2.DefaultBackgroundColor(&mut now) };
+        crate::trace(format_args!(
+            "see-through: webview background alpha {}",
+            now.A
+        ));
+        Ok(())
     }
 
-    /// The surface's size in device pixels and the page's top in it, with
-    /// the window kept on the webview's bounds. None off the owner thread,
-    /// and once removed. The page always starts at the webview's top here
-    /// (WebView2 has no title-bar inset), so `inner_height` is not needed.
+    /// The surface's size in device pixels and the page's top in it. None
+    /// off the owner thread, and once removed. The visual sits at the
+    /// container's origin, where wry puts the webview; the page always
+    /// starts at the webview's top here (WebView2 has no title-bar inset),
+    /// so `inner_height` is not needed.
     pub(crate) fn geometry(&self, _inner_height: f32) -> Option<((u32, u32), f32)> {
         self.measure()
     }
@@ -316,49 +281,26 @@ impl View {
     fn measure(&self) -> Option<((u32, u32), f32)> {
         let ctl = self.ctl.lock();
         let c = ctl.as_ref()?.get()?;
-        let b = bounds(c)?;
-        let view = self.view.lock();
-        let h = view.as_ref()?.0.get();
-        let mut placed = self.placed.lock();
-        if *placed != b {
-            let (x, y, w, hh) = b;
-            let moved = unsafe {
-                SetWindowPos(
-                    h,
-                    None,
-                    x,
-                    y,
-                    w.max(1),
-                    hh.max(1),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
-            if moved.is_ok() {
-                *placed = b;
-            }
-        }
-        Some(((b.2.max(0) as u32, b.3.max(0) as u32), 0.0))
+        let (_, _, w, h) = bounds(c)?;
+        self.mark();
+        Some(((w.max(0) as u32, h.max(0) as u32), 0.0))
     }
 
     /// The webview's pixel ratio (its window's DPI over 96), for tests and
     /// logs. None off the owner thread.
     #[allow(dead_code)]
     pub(crate) fn scale(&self) -> Option<f64> {
-        let view = self.view.lock();
-        let h = view.as_ref()?.0.get();
+        let h = self.host.get();
         owns(h).then(|| unsafe { GetDpiForWindow(h) } as f64 / 96.0)
     }
 
-    /// Hide the painter's window, let the webview paint its background
-    /// again and let go of the webview. Owner thread only; once (a later
-    /// call does nothing). Returns the painter's window, hidden, for the
-    /// caller to destroy once nothing presents into it.
+    /// Let the webview paint its background again, put its windows' styles
+    /// back (which hides the painter's visual at once) and let go of the
+    /// webview. Owner thread only; once (a later call does nothing).
     pub(crate) fn remove(&self) -> Option<MainOnly> {
         let ctl = {
             let mut ctl = self.ctl.lock();
-            if ctl.as_ref().is_some_and(|c| c.get().is_none()) {
-                return None; // not the owner thread
-            }
+            ctl.as_ref()?.get()?; // None: removed, or not the owner thread
             ctl.take()
         };
         let drew = self.drew.lock().take();
@@ -368,11 +310,12 @@ impl View {
             let _ = unsafe { c2.SetDefaultBackgroundColor(drew) };
         }
         drop(ctl);
-        let view = self.view.lock().take()?;
-        let h = view.0.get();
-        if ours(h) && owns(h) {
-            let _ = unsafe { ShowWindow(h, SW_HIDE) };
+        for (h, had) in self.marked.lock().drain(..) {
+            let h = h.get();
+            if !had && unsafe { IsWindow(Some(h)) }.as_bool() {
+                set_transparent(h, false);
+            }
         }
-        Some(view)
+        Some(MainOnly)
     }
 }
