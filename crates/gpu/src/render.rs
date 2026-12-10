@@ -2846,6 +2846,7 @@ mod tests {
                 Some("Consolas"),
                 Some("Cascadia Mono"),
                 Some("Lucida Console"),
+                Some("Courier New"),
             ];
             for face in faces {
                 for st in [sheet_style(face), big_style(face)] {
