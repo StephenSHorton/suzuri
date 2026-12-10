@@ -23,7 +23,7 @@ Suzuri's own wiring is the full worked example: `app/src/gpu.rs` and
 
 | Part | Where | Notes |
 |---|---|---|
-| `rsz-gpu` | `{ git = "https://github.com/StephenSHorton/suzuri", tag = "gpu-v0.2.0", features = ["tauri"] }` | `gpu-v0.2.1` or later for `host::closed` (step 6 below). The default feature, `native`, is the painter itself; it builds only for macOS and Windows targets. Elsewhere, or with `default-features = false`, the commands do nothing and `gpu_start` answers an error. |
+| `rsz-gpu` | `{ git = "https://github.com/StephenSHorton/suzuri", tag = "gpu-v0.2.1", features = ["tauri"] }` | `host::closed` (step 6 below) needs `gpu-v0.2.1` or later. The default feature, `native`, is the painter itself; it builds only for macOS and Windows targets. Elsewhere, or with `default-features = false`, the commands do nothing and `gpu_start` answers an error. |
 | `rsz-term` | `term-v0.10.0` or later; the app's own pin can stay | rsz-gpu does not depend on rsz-term. It decodes rsz-term's frames, format version 1, and `term-v0.10.0`'s frames decode (a test in `grid.rs`). Later rsz-term adds an optional cluster table, which the painter draws whole. |
 | `suzuri-view` | `https://github.com/StephenSHorton/suzuri/releases/download/view-v0.4.0/suzuri-view-0.4.0.tgz`, cut from the same commit as the tag | `gpu_sync.js` and `paint_switch.js` first shipped in 0.4.0. |
 
