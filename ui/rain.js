@@ -1,5 +1,5 @@
 // Rain (Settings › Look › Rain, config shell_ambient "rain"): falling glyphs
-// over the panes, in the theme's colours. One canvas over #root that takes no
+// over the panes, in the theme's accent colour. One canvas over #root that takes no
 // pointer events and blends with what is under it, so the terminal's text
 // stays on top (with native painting it draws plainly instead, fainter:
 // rain_blend.js). Go's shell_matrix_opacity (0-100) and shell_rain_color still
@@ -45,7 +45,7 @@ function resolve(value) {
 }
 
 function readColors() {
-  ink = resolve(tint || "var(--color-success, var(--color-text-primary))")
+  ink = resolve(tint || "var(--color-accent, var(--color-text-primary))")
   const bg = parseColor(resolve("var(--term-bg, var(--color-background-body))"))
   const look = rainLook(bg, document.documentElement.classList.contains("gpu"), level)
   canvas.style.mixBlendMode = look.blend
