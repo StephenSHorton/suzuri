@@ -115,6 +115,9 @@ pub struct Grid {
     /// Multi-codepoint graphemes (👍🏽, e + U+0301) by (row, col): their
     /// width in columns and text. The cell keeps the base codepoint.
     clusters: HashMap<(u16, u16), (u8, String)>,
+    /// The cursor as the last frame placed it: column, row and shape (the
+    /// header's cx, cy and shape; 0 hides it).
+    pub cursor: (u16, u16, u8),
 }
 
 impl Grid {
@@ -142,6 +145,7 @@ impl Grid {
         self.rows = other.rows;
         self.cells.clone_from(&other.cells);
         self.clusters.clone_from(&other.clusters);
+        self.cursor = other.cursor;
     }
 
     /// The text of row y, for tests and logs ("" for blanks past the end).
@@ -178,6 +182,7 @@ impl Grid {
     pub fn apply(&mut self, b: &[u8]) -> Result<Header, FrameError> {
         let h = decode_header(b)?;
         self.resize(h.cols, h.rows);
+        self.cursor = (h.cx, h.cy, h.shape);
         let u16_at = |i: usize| -> Result<u16, FrameError> {
             b.get(i..i + 2)
                 .map(|s| u16::from_le_bytes([s[0], s[1]]))

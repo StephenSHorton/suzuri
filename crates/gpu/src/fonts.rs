@@ -15,7 +15,7 @@
 //! Cell size and baseline are never taken from a face: they are the page's
 //! (Style cw, ch, base), so the page's cursor and selection line up.
 
-pub(crate) use crate::ink::{BOLD, Cell, ITALIC, Ink, SLANT, Text, is_emoji};
+pub(crate) use crate::ink::{BOLD, Cell, ITALIC, Ink, SLANT, Text, is_emoji, pad};
 use crate::ink::{classify, gohu_glyph, gohu_has, load_gohu};
 use ab_glyph::FontVec;
 use objc2_core_foundation::{
@@ -161,9 +161,10 @@ impl Fonts {
         })
     }
 
-    /// Draw t with attrs into a pair of slots: narrow from the left one's
-    /// left edge (what overhangs its cell, as an italic's top does, goes on
-    /// into the right one, as the page's fillText does), wide across both.
+    /// Draw t with attrs into a pair of slots: narrow from cell.pad into the
+    /// left one (what overhangs its cell, as an italic's top does, goes on
+    /// into the right one, and its tail into the pad, as the page's
+    /// fillText does), wide across both.
     pub(crate) fn draw(&self, t: Text<'_>, attrs: u8, wide: bool, cell: &Cell) -> Ink {
         if is_emoji(t, wide) {
             return self.core_text(&t.string(), &self.emoji, false, true, wide, cell);
@@ -255,11 +256,14 @@ impl Fonts {
             CGContext::set_text_position(c, -width / 2.0, 0.0);
             unsafe { line.draw(&ctx) };
         } else {
-            CGContext::set_text_position(c, 0.0, baseline);
+            // A narrow glyph's cell starts pad pixels in, so a negative
+            // left bearing (an italic j's tail) has room.
+            let x0 = if wide { 0.0 } else { cell.pad as CGFloat };
+            CGContext::set_text_position(c, x0, baseline);
             unsafe { line.draw(&ctx) };
             if strike {
                 let dx = cell.dpr.round().max(1.0) as CGFloat;
-                CGContext::set_text_position(c, dx, baseline);
+                CGContext::set_text_position(c, x0 + dx, baseline);
                 unsafe { line.draw(&ctx) };
             }
         }

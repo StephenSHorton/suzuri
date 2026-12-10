@@ -10,16 +10,26 @@ use ab_glyph::{Font, FontVec, PxScale, point};
 pub(crate) const BOLD: u8 = 1;
 pub(crate) const ITALIC: u8 = 2;
 
+/// A narrow glyph's room left of its cell, as a share of the slot: enough
+/// for an italic's descender (Gohu's sheared j leans about a quarter of its
+/// descent; Menlo Italic's j and f reach about 2 device pixels), leaving
+/// the rest of the pair for the italic top and bold strike on the right.
+pub(crate) fn pad(slot_w: u32) -> u32 {
+    (slot_w * 3).div_ceil(10)
+}
+
 /// The slant of a synthesised italic (WebKit's synthetic oblique is about
 /// 14 degrees; tan 14° ≈ 0.25), as x per y.
 pub(crate) const SLANT: f32 = 0.25;
 
 /// One cell in device pixels: the atlas slot (a glyph is drawn into a pair
 /// of slots, 2*slot.0 by slot.1), the page's cell size, font size and
-/// baseline, and the pixel ratio.
+/// baseline, the pixel ratio, and how far into the pair a narrow glyph's
+/// cell starts (room for ink left of it: an italic j's or f's tail).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cell {
     pub slot: (u32, u32),
+    pub pad: u32,
     pub cw: f32,
     pub ch: f32,
     pub px: f32,
@@ -114,7 +124,9 @@ pub(crate) fn gohu_glyph(font: &FontVec, c: char, attrs: u8, wide: bool, cell: &
     let left = if wide {
         ((draw_w as f32 - b.width()) / 2.0).max(0.0) as i32
     } else {
-        (b.min.x.floor() as i32).max(0)
+        // At its own bearing, as fillText puts it: a negative one reaches
+        // into the pad.
+        cell.pad as i32 + (b.min.x.floor() as i32).max(-(cell.pad as i32))
     };
     let strike = if attrs & BOLD != 0 {
         cell.dpr.round().max(1.0) as i32
@@ -182,6 +194,7 @@ pub(crate) mod tests {
     pub(crate) fn cell() -> Cell {
         Cell {
             slot: (16, 34),
+            pad: pad(16),
             cw: 16.0,
             ch: 34.0,
             px: 28.0,

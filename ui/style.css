@@ -76,11 +76,12 @@ html, body {
   position: absolute; pointer-events: none; background: var(--term-cursor-fill, var(--term-cursor, var(--color-text-primary))); opacity: .85;
   mix-blend-mode: difference;
 }
-/* RSZ_PAINT=gpu (app/src/gpu.rs): a native painter under the page paints
-   the cells and the page's background, so the page leaves both clear. The
-   cursor can't blend with cells it doesn't see: it is drawn plain. */
+/* Native painting (app/src/gpu.rs): a native painter under the page paints
+   the cells, the page's background and the cursor (blended as above, since
+   it sees the cells), so the page leaves them clear. The page's cursor
+   stays laid out, unseen: the IME is placed on it. */
 html.gpu, html.gpu body, html.gpu .pane { background: transparent; }
-html.gpu .pane .cursor { mix-blend-mode: normal; background: var(--term-cursor, var(--color-text-primary)); opacity: .6; }
+html.gpu .pane .cursor { visibility: hidden; }
 .pane .cursor.underline { height: 2px !important; margin-top: calc(var(--ch) - 2px); }
 .pane .cursor.beam { width: 2px !important; }
 .pane .cursor.hollow { background: transparent; border: 1px solid var(--term-cursor, var(--color-text-primary)); mix-blend-mode: normal; }
