@@ -1,7 +1,7 @@
 // node --test ui/view/test
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { foldOutside, restorePatch, pagesFor, newProfileName, changed, TERMINAL_PARTS, ALL_PARTS, LOOK_PARTS, SESSION_PARTS, PART_KEYS } from "../settings_rules.js"
+import { foldOutside, restorePatch, KEPT_ON_CANCEL, pagesFor, newProfileName, changed, TERMINAL_PARTS, ALL_PARTS, LOOK_PARTS, SESSION_PARTS, PART_KEYS } from "../settings_rules.js"
 
 test("Esc after an outside change keeps it and undoes only this screen's", () => {
   const snap = { font_size_px: 14, ui_theme: "neutral", cursor: "block" }
@@ -22,6 +22,17 @@ test("Cancel puts back only the keys that differ, never the window frame", () =>
   const cfg = { font_size_px: 18, cursor: "block", window: { w: 900 }, profiles: [{ name: "a" }, { name: "b" }] }
   assert.deepEqual(restorePatch(snap, cfg), { font_size_px: 14, profiles: [{ name: "a" }] })
   assert.equal(restorePatch(snap, { ...snap, window: { w: 1 } }), null)
+})
+
+test("Cancel keeps Native painting as switched: the window already follows it", () => {
+  // Turned off on this screen: each window's painter stepped aside at once.
+  // Putting "native" back would show the switch On over a page-painted window.
+  const snap = { paint: "native", font_size_px: 14 }
+  assert.deepEqual(restorePatch(snap, { paint: "page", font_size_px: 18 }), { font_size_px: 14 })
+  assert.equal(restorePatch(snap, { paint: "page", font_size_px: 14 }), null)
+  // Turned on: new windows paint natively, as the switch says.
+  assert.equal(restorePatch({ paint: "page" }, { paint: "native" }), null)
+  assert.ok(KEPT_ON_CANCEL.includes("paint") && KEPT_ON_CANCEL.includes("window"))
 })
 
 test("changed leaves out the window frame", () => {

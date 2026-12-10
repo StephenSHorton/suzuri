@@ -5,7 +5,8 @@
 //
 // No Tauri: the host gives the settings, the choices (rsz-settings' meta())
 // and a save callback, and mounts it inside an Astryx <Theme>. Every change
-// is saved at once; Cancel or Esc puts back what was there when it opened.
+// is saved at once; Cancel or Esc puts back what was there when it opened,
+// except Native painting, which takes effect when switched (KEPT_ON_CANCEL).
 // A host can show only some parts (`parts`, e.g. TERMINAL_PARTS).
 import { useEffect, useRef, useState } from "react"
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog"
@@ -28,10 +29,10 @@ import { Tooltip } from "@astryxdesign/core/Tooltip"
 import { Plus, Trash2 } from "lucide-react"
 import {
   ALL_PARTS, TERMINAL_PARTS, LOOK_PARTS, SESSION_PARTS, PART_KEYS,
-  pagesFor, foldOutside, restorePatch, changed, newProfileName, shortPath,
+  pagesFor, foldOutside, restorePatch, KEPT_ON_CANCEL, changed, newProfileName, shortPath,
 } from "../settings_rules.js"
 
-export { ALL_PARTS, TERMINAL_PARTS, LOOK_PARTS, SESSION_PARTS, PART_KEYS, pagesFor, foldOutside, restorePatch, changed, newProfileName, shortPath }
+export { ALL_PARTS, TERMINAL_PARTS, LOOK_PARTS, SESSION_PARTS, PART_KEYS, pagesFor, foldOutside, restorePatch, KEPT_ON_CANCEL, changed, newProfileName, shortPath }
 
 export const LABELS = {
   cursors: { block: "Block", underline: "Underline", bar: "Bar" },
@@ -298,7 +299,7 @@ function LookPage({ cfg, meta, show, onSet, themeIcon }) {
         </FieldRow>
       )}
       {show.has("paint") && meta.native_paint && (
-        <FieldRow label="Native painting" description="Draw the terminal with the GPU. Turn off to use the web painter; turning it back on applies to new windows.">
+        <FieldRow label="Native painting" description="Draw the terminal with the GPU. Turn off to use the web painter (Cancel keeps it); turning it back on applies to new windows.">
           <Switch label="Native painting" isLabelHidden
             value={cfg.paint !== "page"} onChange={(on) => onSet({ paint: on ? "native" : "page" })} />
         </FieldRow>
