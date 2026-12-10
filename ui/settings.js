@@ -4,7 +4,8 @@
 // mounts; this module wires it to Tauri (config_get, config_meta,
 // config_set) and keeps the API app.js uses. Every change is saved at once
 // and previewed live; Cancel or Esc puts back what was there when the
-// window opened, as Go's Esc does.
+// window opened, as Go's Esc does, except Native painting (it takes effect
+// when switched: settings_rules.js KEPT_ON_CANCEL).
 //
 // After each save the window gets a `rsz:config` event with the saved
 // settings, so other parts (themes and fonts, #284) can apply them.
