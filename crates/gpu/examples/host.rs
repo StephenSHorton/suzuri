@@ -34,6 +34,14 @@ fn pane(painters: &Painters, label: &str, id: u32, ch: &Channel<InvokeResponseBo
     }
 }
 
+/// A child webview (one that is not a window of its own, like a drawer)
+/// closing: its painter comes out with it, quietly. A window's painter
+/// closes by itself when the window goes.
+#[allow(dead_code)]
+fn child_webview_closed(app: &tauri::AppHandle, label: &str) {
+    host::closed(app, label);
+}
+
 fn main() {
     let policy = Policy {
         start: Box::new(|| {
