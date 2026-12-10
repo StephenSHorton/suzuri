@@ -29,7 +29,9 @@ export function pagesFor(parts?: SettingsPart[]): SettingsPage[]
 /** A change made elsewhere while the window is open, folded into Cancel's snapshot. */
 /** asked: the last value this window saved per key; an outside value equal to it is that save coming back. */
 export function foldOutside<T extends Record<string, unknown>>(snap: T, cfg: T, outside: T, asked?: Record<string, unknown>): T
-/** What Cancel saves: the keys that differ from the snapshot, never `window`; null when none do. */
+/** Keys Cancel never puts back: `window` (it saves itself) and `paint` (native painting takes effect when switched). */
+export const KEPT_ON_CANCEL: readonly string[]
+/** What Cancel saves: the keys that differ from the snapshot, never those in KEPT_ON_CANCEL; null when none do. */
 export function restorePatch(snap: Record<string, unknown>, cfg: Record<string, unknown>): Record<string, unknown> | null
 /** Whether two settings differ, leaving out `window`. */
 export function changed(a: Record<string, unknown> | null | undefined, b: Record<string, unknown> | null | undefined): boolean

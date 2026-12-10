@@ -18,6 +18,10 @@
 # `suzuri --keeper-host` process, counted in the CPU and memory figures;
 # RSZ_KEEPER=0 runs them in the app instead, for the comparison.
 # RSZ_RAIN=1 turns Settings › Look › Rain on in that config.
+# RSZ_PAINT picks rsz's painter: gpu (native painting, the macOS default),
+# page or worker. It is always set for the run (gpu when unset), so the
+# run never depends on a settings file, and the header and summary.json
+# name it.
 set -eu
 APP=${1:?rsz or suzuri}
 SAMPLES=${2:-300}
@@ -50,11 +54,16 @@ rsz)
     printf '{"shell_ambient": "rain"}\n' > "$H/config/config.json"
   fi
   KEEPER=${RSZ_KEEPER:-1}
+  PAINT=${RSZ_PAINT:-gpu}
+  case "$PAINT" in
+  gpu | page | worker) ;;
+  *) echo "RSZ_PAINT: gpu, page or worker (not $PAINT)"; exit 2 ;;
+  esac
   # Sockets are capped at 104 bytes, so the kept shells' folder is short.
   KDIR="/tmp/rszb-$$"
   rm -rf "$KDIR"
-  echo "rsz: kept shells $([ "$KEEPER" = 0 ] && echo off || echo on), rain $([ "${RSZ_RAIN:-0}" = 1 ] && echo on || echo off), config $H/config"
-  HOME="$H" LOCALAPPDATA="$H/config" RSZ_CONFIG_DIR="$H/config" RSZ_KEEPER_DIR="$KDIR" RSZ_KEEPER="$KEEPER" \
+  echo "rsz: painter $PAINT, kept shells $([ "$KEEPER" = 0 ] && echo off || echo on), rain $([ "${RSZ_RAIN:-0}" = 1 ] && echo on || echo off), config $H/config"
+  HOME="$H" LOCALAPPDATA="$H/config" RSZ_CONFIG_DIR="$H/config" RSZ_KEEPER_DIR="$KDIR" RSZ_KEEPER="$KEEPER" RSZ_PAINT="$PAINT" \
     RSZ_BENCH_OUT="$OUT/inapp.json" RSZ_TRACE=1 RSZ_PANES=8 RSZ_CMD="$WRAP" "$R/target/release/suzuri" > "$OUT/app.log" 2>&1 &
   PID=$!
   sleep 4
@@ -149,15 +158,15 @@ if [ -n "$HOSTS" ]; then
   rm -rf "$KDIR"
 fi
 
-KEEPER_HOSTS=$(echo $HOSTS | wc -w | tr -d ' ') KEEPER_ON=$([ -n "$HOSTS" ] && echo 1 || echo 0) \
+PAINTER=${PAINT:-} KEEPER_HOSTS=$(echo $HOSTS | wc -w | tr -d ' ') KEEPER_ON=$([ -n "$HOSTS" ] && echo 1 || echo 0) \
 python3 - "$OUT" "$APP" "$MEM0" "$MEM1" "$CPU0" "$CPU1" "$T0" "$T1" <<'EOF'
-import json, sys
+import json, os, sys
 out, app, m0, m1, c0, c1, t0, t1 = sys.argv[1:]
 probe = json.load(open(f"{out}/probe.json")) if __import__("os").path.exists(f"{out}/probe.json") else {}
 secs = max(1, int(t1) - int(t0))
 mem = sorted(float(x) for x in open(f"{out}/mem.txt").read().split() if x.strip())
 import os
-s = {"app": app, "panes": 8, "keeper": os.environ.get("KEEPER_ON", "") == "1", "keeper_hosts": int(os.environ.get("KEEPER_HOSTS", "0")), "probe_ms": probe,
+s = {"app": app, "painter": os.environ.get("PAINTER") or None, "panes": 8, "keeper": os.environ.get("KEEPER_ON", "") == "1", "keeper_hosts": int(os.environ.get("KEEPER_HOSTS", "0")), "probe_ms": probe,
      "footprint_mb_samples": {"n": len(mem), "min": mem[0] if mem else 0, "median": mem[len(mem)//2] if mem else 0, "max": mem[-1] if mem else 0},
      "footprint_mb_start": float(m0), "footprint_mb_end": float(m1),
      "cpu_cores_avg": round((float(c1) - float(c0)) / secs, 3), "secs": secs}
