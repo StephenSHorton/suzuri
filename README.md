@@ -123,15 +123,18 @@ Dev knobs: `RSZ_CMD` (pane command instead of the shell), `RSZ_PANES`,
 `RSZ_BENCH=1` with `RSZ_BENCH_SECS` and `RSZ_BENCH_OUT` (latency probe),
 `RSZ_TRACE=1` (log PTY reads).
 
-Native painting (macOS, on by default): a wgpu (Metal) painter under a
-see-through page paints the cells; the page keeps keys, IME, the mouse and
-the chrome (`crates/gpu`, `app/src/gpu.rs`). Settings › Look › Native
+Native painting (macOS and Windows, on by default): a wgpu (Metal or
+Direct3D 12) painter under a see-through page paints the cells; the page
+keeps keys, IME, the mouse and the chrome (`crates/gpu`, its `host` module
+for the Tauri side, and `app/src/gpu.rs` for Suzuri's policy). Another
+Tauri app hosts it the same way: `ui/view/NATIVE_PAINT.md`. Settings › Look › Native
 painting (`paint`: native or page) turns it off; off takes effect at once,
 back on in new windows. If the painter fails, the window goes back to page
 painting. `RSZ_PAINT=gpu` or `RSZ_PAINT=page` overrides the setting (benches;
 `worker` is the paint worker). `RSZ_GPU_TRACE=<file>` logs its frame timings.
-It is the `gpu-paint` cargo feature, on by default and built only for macOS
-(Windows and Linux link no wgpu); `--no-default-features` leaves it out.
+It is the `gpu-paint` cargo feature (rsz-gpu's `native`), on by default and
+built only for macOS and Windows (Linux links no wgpu);
+`--no-default-features` leaves it out.
 
 Logs: `suzuri.log` in `~/Library/Logs/suzuri` (macOS) or
 `%LOCALAPPDATA%\suzuri\logs` (Windows), `$RSZ_CONFIG_DIR/logs` when that is

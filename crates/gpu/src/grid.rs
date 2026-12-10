@@ -482,4 +482,22 @@ mod tests {
         .unwrap();
         assert_eq!(g.text(0), "ok");
     }
+
+    /// Frames as rsz-term's encoder wrote them at `term-v0.10.0` (the
+    /// rsz-term Hearth's desktop app pins; testdata/frames is byte for byte
+    /// the same at that tag): the painter decodes them, so a host need not
+    /// move its rsz-term to take rsz-gpu (the cluster table is additive).
+    #[test]
+    fn frames_from_term_v0_10_0_decode() {
+        let mut g = Grid::default();
+        let full = include_bytes!("../../../testdata/frames/full.bin");
+        let h = g.apply(full).expect("full.bin");
+        assert!(h.full);
+        assert_eq!(h.nclusters, 0);
+        assert!(h.cols > 0 && h.rows > 0);
+        let partial = include_bytes!("../../../testdata/frames/partial.bin");
+        let h2 = g.apply(partial).expect("partial.bin");
+        assert!(!h2.full);
+        assert_eq!((h2.cols, h2.rows), (h.cols, h.rows));
+    }
 }

@@ -65,6 +65,10 @@ suzuri itself mounts every pane this way (`ui/app.js`, `ui/pane_input.js`), with
 
 An error (a frame shorter than its 32-byte header, a frame in another format version, or a frame that fails to paint) shows in the view until the next frame paints or `setStyle` is called. When the view is unmounted while it has focus, it calls `host.focus(false)`.
 
+## Native painting
+
+A Tauri host can have Suzuri's native GPU painter draw its panes under a see-through page, as Suzuri does by default on macOS and Windows: the Rust crate `rsz-gpu` with its `tauri` feature, `suzuri-view/gpu_sync.js` and `suzuri-view/paint_switch.js` here, and each view mounted with `paint: "external"`. [`NATIVE_PAINT.md`](NATIVE_PAINT.md) lists every call. What changed in each release: [`CHANGELOG.md`](CHANGELOG.md).
+
 ## Settings window and command palette
 
 suzuri's own Settings window and command palette, for a host whose page is React with Astryx (Hearth's terminal). suzuri itself mounts these same ones. They need no Tauri: the host passes in the settings, the choices and the commands, and gets back saves and runs. `react`, `react-dom`, `@astryxdesign/core` (0.7.12) and `lucide-react` are peer dependencies, optional because the terminal view above needs none of them. Both ship compiled to plain JS (`dist/`, built when the package is packed), so the host's bundler needs no JSX support for them. Mount them inside the host's Astryx `<Theme>`: they take its theme and leave their own look to it.
@@ -117,6 +121,7 @@ suzuri 0.10 had one hidden textarea and one paint loop for every pane in `ui/app
 - `pointer.js`: selection, mouse reports and links (⌘- or Ctrl-click on macOS; on an alt screen that reports the mouse, a double or triple click still selects)
 - `smooth.js`: eased scrollback scrolling (Go suzuri's k = 16 ease, in whole lines)
 - `images.js`: inline images and Kitty graphics
+- `gpu_sync.js`, `paint_switch.js`: the page side of native painting (rsz-gpu's `tauri` feature): what the page tells the painter, and the Native painting switch; types beside them. `NATIVE_PAINT.md` is the whole contract for a Tauri host.
 - `view.css`: the look, themed through `--rsz-*` custom properties, and the Gohu `@font-face`
 - `fonts/`: the bundled Gohu (GohuFont uni14 Nerd Font Mono) and its license, `COPYING-LICENSE`
 

@@ -37,6 +37,16 @@ package's `prepack` (`ui/view/build.mjs`), which compiles their JSX to
 `ui/view/dist` with Vite from `ui/node_modules`, so run `npm ci` in `ui/`
 first.
 
+rsz-gpu (`crates/gpu`, the native painter, with its `tauri` feature the
+host half another Tauri app registers; `ui/view/NATIVE_PAINT.md`) is
+released as a git tag only, `gpu-v<v>` (the version in
+`crates/gpu/Cargo.toml`), for apps to depend on by
+`{ git = "https://github.com/StephenSHorton/suzuri", tag = "gpu-v<v>" }`.
+Cut it on the same commit as the suzuri-view release that carries its page
+side; as with `settings-v…` and
+`caffeine-v…`, an annotated tag pushed to origin, no GitHub release. Each
+version is tagged once, so bump the crate's version first.
+
 rsz-keeper-host (`crates/keeper-host`, hearth#190) is the shell keeper's
 host as its own small program (4 to 6 MB stripped; no Tauri, no window), for
 apps that keep shells without Suzuri installed: Hearth bundles it. It is the

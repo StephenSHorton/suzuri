@@ -21,7 +21,7 @@ function declared(file) {
   return [...names].sort()
 }
 
-for (const [js, dts] of [["index.js", "index.d.ts"], ["frame.js", "frame.d.ts"], ["keys.js", "keys.d.ts"], ["kitty.js", "kitty.d.ts"], ["layout_ops.js", "layout_ops.d.ts"], ["sash_ops.js", "sash_ops.d.ts"], ["tab_rules.js", "tab_rules.d.ts"], ["settings_rules.js", "settings_rules.d.ts"], ["palette_rules.js", "palette_rules.d.ts"]]) {
+for (const [js, dts] of [["index.js", "index.d.ts"], ["frame.js", "frame.d.ts"], ["keys.js", "keys.d.ts"], ["kitty.js", "kitty.d.ts"], ["layout_ops.js", "layout_ops.d.ts"], ["sash_ops.js", "sash_ops.d.ts"], ["tab_rules.js", "tab_rules.d.ts"], ["settings_rules.js", "settings_rules.d.ts"], ["palette_rules.js", "palette_rules.d.ts"], ["gpu_sync.js", "gpu_sync.d.ts"], ["paint_switch.js", "paint_switch.d.ts"]]) {
   test(`${dts} declares exactly ${js}'s exports`, async () => {
     const mod = await import(here(js))
     assert.deepEqual(declared(dts), Object.keys(mod).sort())
@@ -62,7 +62,7 @@ test("package.json: every exported .js has types, and the files ship", () => {
 })
 
 test("the terminal's own modules import no React", () => {
-  for (const f of ["index.js", "frame.js", "keys.js", "kitty.js", "layout_ops.js", "sash_ops.js", "tab_rules.js", "settings_rules.js", "palette_rules.js"]) {
+  for (const f of ["index.js", "frame.js", "keys.js", "kitty.js", "layout_ops.js", "sash_ops.js", "tab_rules.js", "settings_rules.js", "palette_rules.js", "gpu_sync.js", "paint_switch.js"]) {
     assert.doesNotMatch(readFileSync(here(f), "utf8"), /from\s+"(react|react-dom|@astryxdesign|lucide-react)/, f)
   }
 })

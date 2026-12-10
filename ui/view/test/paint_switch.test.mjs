@@ -1,4 +1,4 @@
-// node --test ui/test
+// node --test ui/view/test
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { paintSwitch } from "../paint_switch.js"

@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test *.test.mjs test/*.test.mjs",
+    "test": "node --test *.test.mjs test/*.test.mjs view/test/*.test.mjs",
     "astryx": "node node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs",
     "astryx-catalog": "node scripts/astryx-catalog.mjs"
   },
