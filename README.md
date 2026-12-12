@@ -39,8 +39,10 @@ stats HUD ⌘⇧H / Ctrl+Shift+H, every shortcut ⌘/ / Ctrl+/ (palette:
 "Keyboard shortcuts"). `suzuri version` (or `--version`) prints the version.
 Drag the gap between two panes to resize them; double-click it to even
 the panes out again.
-Closing the last tab (or its last pane) asks "Quit suzuri?"; `exit` in the
-last shell quits. A split runs the same program as the pane it split from.
+Closing a tab (or its only pane) with a program running in it asks first and
+names the programs. Closing the last tab (or its last pane) always asks
+"Quit suzuri?"; `exit` in the last shell quits. A split runs the same
+program as the pane it split from.
 Up to 16 tabs and 24 panes.
 
 Kept shells (macOS and Windows; built for Linux too but not tried there; cards hearth#913,

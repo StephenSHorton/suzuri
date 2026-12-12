@@ -183,7 +183,7 @@ fn busy_panes(app: &AppHandle) -> Vec<String> {
 
 /// "claude in suzuri": a program and the last part of its pane's folder
 /// ("~" for home, nothing when unknown).
-fn busy_label(program: Option<&str>, cwd: &str, home: &str) -> String {
+pub(crate) fn busy_label(program: Option<&str>, cwd: &str, home: &str) -> String {
     let name = program.filter(|n| !n.is_empty()).unwrap_or("a program");
     let trimmed = cwd.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() && cwd.is_empty() {

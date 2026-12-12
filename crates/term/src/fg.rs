@@ -57,7 +57,7 @@ impl Probe {
 
 /// A process name as a person reads it: no folder, no ".exe", and a login
 /// shell's leading "-" dropped.
-pub(crate) fn clean_name(raw: &str) -> String {
+pub fn clean_name(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
     let base = base.strip_prefix('-').unwrap_or(base);
     match base.len().checked_sub(4) {
