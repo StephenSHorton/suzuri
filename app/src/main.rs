@@ -26,6 +26,7 @@ mod notices;
 mod notify;
 mod paste;
 mod restore;
+mod running;
 mod sidecar;
 mod toast_look;
 mod update;
@@ -1554,6 +1555,7 @@ fn main() {
             rsz_gpu::host::gpu_released,
             rsz_gpu::host::gpu_stop,
             pane_close,
+            running::panes_running,
             pane_select,
             pane_copy,
             pane_paste,

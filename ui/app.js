@@ -24,6 +24,7 @@ import { closeLarge } from "./images.js"
 import { cleanTitle } from "./activity_state.js"
 import { tabTitle, stickyAt, windowTitle, zoomCycle, MAX_TABS, MAX_PANES } from "./view/tab_rules.js"
 import { confirm, isOpen as confirmOpen } from "./confirm.js"
+import { closeAsk } from "./close_ask.js"
 import { FocusReports } from "./focus_report.js"
 import { chrome } from "./chrome/store.js"
 import { showToast } from "./chrome/Toasts.jsx"
@@ -1073,15 +1074,20 @@ async function split(dir, pane = focused, opts = {}) {
 }
 
 // how: "user" (⌘W, the palette), "exit" (its shell ended) or "ai" (AI
-// control). The last pane of the last tab asks "Quit suzuri?" when the user
-// closes it and quits when its shell ends (Go's closePageAt); AI control
-// gets a fresh shell there instead.
+// control). A tab's only pane closes the tab, so the user is asked as for
+// the tab (mayCloseTab). The last pane of the last tab quits, also when its
+// shell ends (Go's closePageAt); AI control gets a fresh shell there instead.
 async function closePane(pane, how = "user") {
   if (!pane) return
+  if (how === "user" && allPanes(pane.tab.tree).length === 1) {
+    if (!(await mayCloseTab(pane.tab))) return
+    // It went, or got company, while the box was up.
+    if (pane.disposed || !tabs.includes(pane.tab)) return
+  }
   const last = tabs.length === 1 && allPanes(pane.tab.tree).length === 1 && pane.tab.tree?.pane === pane
   // Closing it ends its shell, as any pane's: a kept shell would outlive the quit.
   // Closed on purpose: nothing to bring back after a reboot (restore.rs).
-  if (last && how === "user") return void ((await askQuit()) ? closeShells([pane]).then(forgetSession).then(quit) : focusInput())
+  if (last && how === "user") return void closeShells([pane]).then(forgetSession).then(quit)
   if (last && how === "exit") return forgetSession().then(quit)
   if (!pane.exited && pane.id) invoke("pane_close", { id: pane.id })
   pane.exited = true
@@ -1101,10 +1107,31 @@ async function closePane(pane, how = "user") {
   if (how === "user") { const n = allPanes(tab.tree).length; toast(n === 1 ? "1 pane" : `${n} panes`) }
 }
 
-// Go's confirm-quit modal, and the quit itself (app/src/window.rs).
-function askQuit() {
-  return confirm({ title: "Quit suzuri?", body: "This is the last tab. Close the window?", yes: "Quit", no: "Cancel" })
+// Whether the user's close of tab t may go on: asks when programs run in it
+// (app/src/running.rs), and always for the last tab, which quits (Go's
+// confirm-quit modal). What is open can change before it answers.
+async function mayCloseTab(t) {
+  const closing = allPanes(t.tree).filter((p) => p.id && !p.exited).map((p) => ({ id: p.id, program: !!p.shell?.program }))
+  const running = await invoke("panes_running", { closing }).catch((err) => {
+    log("panes_running", String(err))
+    return closing.filter((c) => c.program).map(() => "a program")
+  })
+  if (!tabs.includes(t)) return false
+  // A box is up already (another close, asked a moment ago): confirm() would
+  // hand this tab that one's answer.
+  if (confirmOpen()) return false
+  const last = tabs.length === 1
+  const ask = closeAsk(running, last)
+  if (!ask) return true
+  let yes = await confirm(ask)
+  // The other tabs ended while the box was up: this close would now quit.
+  if (yes && !last && tabs.length === 1 && tabs[0] === t) yes = await confirm(closeAsk(running, true))
+  if (yes) return true
+  focusInput()
+  return false
 }
+
+// Quit this window (app/src/window.rs).
 function quit() {
   invoke("app_quit").catch((err) => log("quit", String(err)))
 }
@@ -1270,7 +1297,8 @@ function switchTab(delta) {
 }
 
 async function closeTab(t = activeTab) {
-  if (tabs.length === 1) return void ((await askQuit()) ? closeShells(allPanes(t.tree)).then(quit) : focusInput())
+  if (!t || !(await mayCloseTab(t)) || !tabs.includes(t)) return
+  if (tabs.length === 1) return void closeShells(allPanes(t.tree)).then(quit)
   for (const p of allPanes(t.tree)) {
     if (!p.exited && p.id) invoke("pane_close", { id: p.id })
     p.exited = true
