@@ -1120,8 +1120,13 @@ async function mayCloseTab(t) {
   // A box is up already (another close, asked a moment ago): confirm() would
   // hand this tab that one's answer.
   if (confirmOpen()) return false
-  const ask = closeAsk(running, tabs.length === 1)
-  if (!ask || (await confirm(ask))) return true
+  const last = tabs.length === 1
+  const ask = closeAsk(running, last)
+  if (!ask) return true
+  let yes = await confirm(ask)
+  // The other tabs ended while the box was up: this close would now quit.
+  if (yes && !last && tabs.length === 1 && tabs[0] === t) yes = await confirm(closeAsk(running, true))
+  if (yes) return true
   focusInput()
   return false
 }

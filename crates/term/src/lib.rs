@@ -16,7 +16,7 @@ pub mod protocols;
 pub mod shell;
 
 pub use engine::{Engine, EngineEvent, Link, SelectKind};
-pub use fg::clean_name;
+pub use fg::{clean_name, program_behind};
 pub use ghostty::{Ghostty, set_clipboard_reader};
 pub use input::{MouseEvent, MouseKind};
 pub use pane::{Out, Pane, PaneConfig, Sink, State, Submit};

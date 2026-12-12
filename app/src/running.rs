@@ -45,27 +45,30 @@ fn running_in(panes: &Panes, c: &Closing, home: &str) -> Option<String> {
         return None;
     }
     let shell = panes.get(c.id)?;
-    let (front, _, cwd) = shell.program();
+    let (mut front, pid, cwd) = shell.program();
     let launch = panes.launch_of(c.id);
-    let name = ended_by_close(
-        launch.as_ref().and_then(|a| a.first()).map(String::as_str),
-        front.as_deref(),
-        c.program,
-    )?;
+    let launch = launch.as_ref().and_then(|a| a.first()).map(String::as_str);
+    if front.as_deref().is_some_and(|f| starts_itself(launch, f)) {
+        front = pid.and_then(rsz_term::program_behind);
+    }
+    let name = ended_by_close(launch, front.as_deref(), c.program)?;
     Some(busy_label(Some(&name), &cwd.unwrap_or_default(), home))
+}
+
+/// Whether `front` is the pane's own shell again, not a program in it: on
+/// Windows, Git's bash.exe (and wsl.exe) run the real one as their child.
+fn starts_itself(launch: Option<&str>, front: &str) -> bool {
+    cfg!(windows)
+        && launch
+            .map(rsz_term::clean_name)
+            .is_some_and(|o| is_shell(&o) && o.eq_ignore_ascii_case(front))
 }
 
 /// The program a close would end, "" when there is one without a name, None
 /// at an idle prompt. `launch` is the command the pane was started with
 /// (None: the login shell), `front` the program in front of it.
 fn ended_by_close(launch: Option<&str>, front: Option<&str>, program: bool) -> Option<String> {
-    let own = launch.map(rsz_term::clean_name);
     if let Some(f) = front {
-        // Git for Windows' bash.exe is a starter that runs the real bash as
-        // its child: that is the shell itself, not a program in it.
-        if cfg!(windows) && own.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(f)) {
-            return None;
-        }
         return Some(f.to_string());
     }
     if program {
@@ -73,7 +76,7 @@ fn ended_by_close(launch: Option<&str>, front: Option<&str>, program: bool) -> O
     }
     // A pane whose own command is no shell (`claude`, `ssh host`) is that
     // program for as long as it lives.
-    own.filter(|o| !is_shell(o))
+    launch.map(rsz_term::clean_name).filter(|o| !is_shell(o))
 }
 
 fn is_shell(name: &str) -> bool {
@@ -100,7 +103,7 @@ fn is_shell(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ended_by_close as ends;
+    use super::{ended_by_close as ends, starts_itself};
 
     #[test]
     fn an_idle_shell_ends_nothing() {
@@ -135,9 +138,11 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn git_bash_running_its_real_bash_is_idle() {
+    fn only_a_shell_starts_itself() {
         let git = Some("C:\\Program Files\\Git\\bin\\bash.exe");
-        assert_eq!(ends(git, Some("bash"), false), None);
-        assert_eq!(ends(git, Some("node"), false).as_deref(), Some("node"));
+        assert!(starts_itself(git, "bash"));
+        assert!(!starts_itself(git, "node"));
+        assert!(!starts_itself(Some("python.exe"), "python"));
+        assert!(!starts_itself(None, "pwsh"));
     }
 }

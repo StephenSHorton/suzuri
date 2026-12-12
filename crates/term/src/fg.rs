@@ -55,6 +55,16 @@ impl Probe {
     }
 }
 
+/// The program running behind `pid`, a shell that another process of its own
+/// name started: Git for Windows' bash.exe runs the real bash, which forks a
+/// bash for each command, so the program is several processes down. Looks
+/// through children of the same name for the first with another; None when
+/// there is none (an idle prompt). Always None on Unix, where the probe asks
+/// the terminal itself.
+pub fn program_behind(pid: u32) -> Option<String> {
+    imp::program_behind(pid)
+}
+
 /// A process name as a person reads it: no folder, no ".exe", and a login
 /// shell's leading "-" dropped.
 pub fn clean_name(raw: &str) -> String {
@@ -149,6 +159,10 @@ mod imp {
             .map(|s| s.trim().to_string())
     }
 
+    pub fn program_behind(_: u32) -> Option<String> {
+        None
+    }
+
     pub fn program_running(p: &Probe) -> bool {
         // SAFETY: tcgetpgrp only reads; a closed or reused fd returns -1.
         let pg = unsafe { libc::tcgetpgrp(p.master_fd) };
@@ -205,6 +219,41 @@ mod imp {
         list.into_iter()
             .filter(|&(pid, ppid, _)| has_child(&[(pid, ppid)], shell))
             .find(|&(pid, _, _)| created(pid).is_some_and(|t| t >= born))
+    }
+
+    pub fn program_behind(pid: u32) -> Option<String> {
+        behind(&processes(), pid, created)
+    }
+
+    pub(super) fn behind(
+        list: &[(u32, u32, String)],
+        pid: u32,
+        created: impl Fn(u32) -> Option<u64>,
+    ) -> Option<String> {
+        let own = super::clean_name(&list.iter().find(|p| p.0 == pid)?.2);
+        let mut seen = vec![pid];
+        let mut at = 0;
+        while let Some(&parent) = seen.get(at) {
+            at += 1;
+            // As in first_child: a child is no older than its parent.
+            let Some(born) = created(parent) else {
+                continue;
+            };
+            for (child, ppid, name) in list {
+                if *ppid != parent || *child == 0 || seen.contains(child) {
+                    continue;
+                }
+                if created(*child).is_none_or(|t| t < born) {
+                    continue;
+                }
+                let name = super::clean_name(name);
+                if !name.eq_ignore_ascii_case(&own) {
+                    return Some(name);
+                }
+                seen.push(*child);
+            }
+        }
+        None
     }
 
     /// When process `pid` started (FILETIME ticks), if it can be asked.
@@ -274,6 +323,23 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
+    /// The tree Git Bash makes: bash.exe, the real bash, its fork, the program.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_behind_shells_of_one_name_is_found() {
+        let list = vec![
+            (2, 1, "bash.exe".to_string()),
+            (3, 2, "bash.exe".to_string()),
+            (4, 3, "PING.EXE".to_string()),
+            (5, 2, "stale.exe".to_string()),
+        ];
+        let at = |pid: u32| Some(if pid == 5 { 0 } else { pid as u64 });
+        let behind = super::imp::behind;
+        assert_eq!(behind(&list, 2, at).as_deref(), Some("PING"));
+        assert_eq!(behind(&list[..2], 2, at), None, "only bash: a prompt");
+        assert_eq!(behind(&list, 9, at), None, "a process that is gone");
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_child_from_before_the_shell_is_not_its_program() {
