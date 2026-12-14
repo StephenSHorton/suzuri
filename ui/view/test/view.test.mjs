@@ -268,27 +268,30 @@ test("setStyle with a font url adds one face per document and unmount takes it o
   await new Promise((r) => setTimeout(r, 0))
 })
 
-test("an image decode still running at unmount closes its bitmap", async () => {
-  const { PaneImages } = await import("../images.js")
-  const p = page()
-  let finish
-  const closed = []
-  const saved = globalThis.createImageBitmap
-  globalThis.createImageBitmap = () => new Promise((r) => { finish = r })
-  try {
-    const imgs = new PaneImages(p.el)
-    imgs.add({ id: 1, format: 100, data: btoa("png") })
-    await new Promise((r) => setTimeout(r, 0))
-    imgs.destroy()
-    finish({ width: 1, height: 1, close() { closed.push(1) } })
-    await new Promise((r) => setTimeout(r, 0))
-    assert.deepEqual(closed, [1])
-    assert.equal(imgs.images.size, 0)
-    assert.equal(imgs.waiting.size, 0)
-  } finally {
-    globalThis.createImageBitmap = saved
-  }
-})
+for (const action of ["unmount", "drop"]) {
+  test(`an image decode still running at ${action} closes its bitmap`, async () => {
+    const { PaneImages } = await import("../images.js")
+    const p = page()
+    let finish
+    const closed = []
+    const saved = globalThis.createImageBitmap
+    globalThis.createImageBitmap = () => new Promise((r) => { finish = r })
+    try {
+      const imgs = new PaneImages(p.el)
+      imgs.add({ id: 1, format: 100, data: btoa("png") })
+      await new Promise((r) => setTimeout(r, 0))
+      if (action === "unmount") imgs.destroy()
+      else imgs.drop([1])
+      finish({ width: 1, height: 1, close() { closed.push(1) } })
+      await new Promise((r) => setTimeout(r, 0))
+      assert.deepEqual(closed, [1])
+      assert.equal(imgs.images.size, 0)
+      assert.equal(imgs.waiting.size, 0)
+    } finally {
+      globalThis.createImageBitmap = saved
+    }
+  })
+}
 
 // ---- the per-pane controller moved out of suzuri's app.js (Stage B of #375)
 

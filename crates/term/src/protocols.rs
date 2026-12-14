@@ -65,6 +65,8 @@ pub enum Kitty {
     },
     /// a=p: show image `id` at the cursor.
     Place { id: u32, place: KittyPlace },
+    /// a=d,d=i: remove the placement but retain the transmitted image.
+    Unplace { id: u32 },
     /// a=d: delete one image and its placements, or all (`id` None).
     Delete { id: Option<u32> },
 }
@@ -441,6 +443,9 @@ impl Protocols {
                     keep_cursor: get("C") == Some("1"),
                 };
                 sink.event(ProtoEvent::Kitty(Kitty::Place { id, place }));
+            }
+            "d" if get("d") == Some("i") => {
+                sink.event(ProtoEvent::Kitty(Kitty::Unplace { id }));
             }
             "d" => {
                 let all = get("d") == Some("A") || (get("d").unwrap_or("").is_empty() && id == 0);

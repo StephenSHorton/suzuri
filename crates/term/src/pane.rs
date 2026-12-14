@@ -481,9 +481,13 @@ impl Pane {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // Codex detects Kitty graphics by terminal name. Include our actual
+        // VT engine while keeping TERM compatible with stock terminfo.
         cmd.env(
             "TERM_PROGRAM",
-            cfg.term_program.as_deref().unwrap_or("suzuri"),
+            cfg.term_program
+                .as_deref()
+                .unwrap_or("suzuri-libghostty-vt"),
         );
         scrub_claude_session_env(&mut cmd);
         for (k, v) in boot_env.iter().chain(&cfg.env) {
@@ -1450,6 +1454,7 @@ impl Feeder<'_> {
                 }
             }
             Kitty::Place { id, place } => self.place(id, place),
+            Kitty::Unplace { id } => self.shared.images.lock().kitty_unplace(id),
             Kitty::Delete { id } => {
                 self.shared.images.lock().kitty_delete(id, &mut ch);
                 self.send(ch);
@@ -1812,6 +1817,7 @@ mod tests {
                 Out::Exit(c) => format!("exit {c:?}"),
                 Out::Title(t) => format!("title {t}"),
                 Out::Notice(n) => format!("notice {}|{}", n.title, n.body),
+                Out::ImageDrop(ids) => format!("dropped {ids:?}"),
                 Out::ImageData(d) => format!("image {} {} {}x{}", d.id, d.name, d.width, d.height),
                 Out::Placements(p) => format!(
                     "placed {:?}",
@@ -2072,6 +2078,28 @@ mod tests {
         pane.join();
     }
 
+    #[test]
+    fn codex_preview_reuses_png_until_uppercase_delete() {
+        // Codex moves a preview with d=i and a=p, without sending the PNG again.
+        let png = png_b64(30, 20);
+        let (first, last) = png.split_at(8);
+        let script = format!(
+            "printf '%s' '\x1b[?1049h\x1b_Ga=T,t=d,f=100,c=3,r=2,q=2,i=7,m=1,C=1;{first}\x1b\\\
+             \x1b_Gm=0,q=2;{last}\x1b\\\x1b[3;5H\x1b_Ga=d,d=i,i=7,q=2;\x1b\\\
+             \x1b_Ga=p,i=7,c=3,r=2,C=1,q=2;\x1b\\'; sleep 1; \
+             printf '%s' '\x1b_Ga=d,d=I,i=7,q=2;\x1b\\'"
+        );
+        let (pane, rx) = run(&["/bin/sh", "-c", &script]);
+        let seen = wait_exit(&rx);
+        pane.join();
+        let moved = seen.iter().position(|m| m == "placed [(1, 2, 4, 3, 2)]");
+        let dropped = seen.iter().position(|m| m == "dropped [1]");
+        assert!(
+            matches!((moved, dropped), (Some(m), Some(d)) if m < d),
+            "{seen:?}"
+        );
+    }
+
     /// Run a shell script that prints a Kitty image then `X`, and give the
     /// screen's lines and what the pane placed.
     fn kitty_then_x(at: &str, keys: &str) -> (Vec<String>, Vec<String>) {
@@ -2209,7 +2237,9 @@ mod tests {
         let p = Pane::spawn(cmd(Some("irori")), sink.clone()).unwrap();
         wait_until("irori", || p.screen_text().contains("[irori]"));
         let d = Pane::spawn(cmd(None), sink).unwrap();
-        wait_until("the default", || d.screen_text().contains("[suzuri]"));
+        wait_until("the default", || {
+            d.screen_text().contains("[suzuri-libghostty-vt]")
+        });
     }
 
     /// S-9: keep_prompt leaves the user's prompt on screen, still reports
