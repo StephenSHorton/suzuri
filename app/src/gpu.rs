@@ -28,16 +28,46 @@ pub(crate) const AVAILABLE: bool = rsz_gpu::host::AVAILABLE;
 /// How a window's panes are painted, as the page's boot.paint: "gpu" (the
 /// native painter), "worker" (paint-worker.js) or "main" (the page, in
 /// requestAnimationFrame). `env` is RSZ_PAINT, which overrides `setting`
-/// (the `paint` key: "native" or "page") for benches: gpu, worker, or page
-/// (also main). Without a painter in the build, "gpu" is "main".
+/// (the `paint` key) for benches: gpu, worker, or page (also main). The
+/// setting: "native" (the default, Settings' switch on), "gpu" (native,
+/// forced by hand: see [`forced`]) or "page". Without a painter in the
+/// build, "gpu" is "main".
 pub(crate) fn mode(env: Option<&str>, setting: &str, available: bool) -> &'static str {
     let native = match env {
         Some("gpu") => true,
         Some("worker") => return "worker",
         Some("page" | "main") => false,
-        _ => setting == "native",
+        _ => matches!(setting, "native" | "gpu"),
     };
     if native && available { "gpu" } else { "main" }
+}
+
+/// Native painting forced by hand: `"paint": "gpu"` in the settings file,
+/// or RSZ_PAINT=gpu. Then a painter that seems to show nothing keeps
+/// painting (horton#1927): no watch for frames that never reach the
+/// screen, and no hand-back to the page for it. With "native" (the
+/// default) it falls back to the page by itself.
+pub(crate) fn forced(env: Option<&str>, setting: &str) -> bool {
+    match env {
+        Some("gpu") => true,
+        Some("worker" | "page" | "main") => false,
+        _ => setting == "gpu",
+    }
+}
+
+/// The `paint` setting in the settings file now ("native" when unset).
+fn setting() -> String {
+    crate::config::load()
+        .get("paint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("native")
+        .to_string()
+}
+
+/// Whether a painter starting now watches that its frames reach the
+/// screen and falls back to the page when they don't: unless forced.
+pub(crate) fn checks() -> bool {
+    !forced(env_paint().as_deref(), &setting())
 }
 
 /// RSZ_PAINT, when set.
@@ -51,11 +81,7 @@ pub(crate) fn current_mode() -> &'static str {
     if env.is_none() && !AVAILABLE {
         return "main";
     }
-    let cfg = crate::config::load();
-    let setting = cfg
-        .get("paint")
-        .and_then(|v| v.as_str())
-        .unwrap_or("native");
+    let setting = setting();
     if env.as_deref() == Some("gpu") && !AVAILABLE {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -64,7 +90,7 @@ pub(crate) fn current_mode() -> &'static str {
             )
         });
     }
-    mode(env.as_deref(), setting, AVAILABLE)
+    mode(env.as_deref(), &setting, AVAILABLE)
 }
 
 /// Whether a window's painter steps aside for `paint`, the setting the page
@@ -139,6 +165,26 @@ mod tests {
         assert!(steps_aside(Some("page"), "native", true));
         // No painter in the build: nothing to keep.
         assert!(steps_aside(None, "native", false));
+    }
+
+    #[test]
+    fn gpu_by_hand_forces_native_painting_and_page_forces_the_page() {
+        // horton#1927: "gpu" in the file is native painting with no
+        // fallback; "native" (the default) falls back; "page" is the page.
+        assert_eq!(mode(None, "gpu", true), "gpu");
+        assert!(forced(None, "gpu"));
+        assert!(!steps_aside(None, "gpu", true));
+        assert_eq!(mode(None, "native", true), "gpu");
+        assert!(!forced(None, "native"));
+        assert_eq!(mode(None, "page", true), "main");
+        assert!(!forced(None, "page"));
+        assert!(steps_aside(None, "page", true));
+        // RSZ_PAINT wins either way.
+        assert!(forced(Some("gpu"), "native"));
+        assert!(!forced(Some("page"), "gpu"));
+        assert_eq!(mode(Some("page"), "gpu", true), "main");
+        // No painter in the build: "gpu" by hand is the page too.
+        assert_eq!(mode(None, "gpu", false), "main");
     }
 
     #[test]

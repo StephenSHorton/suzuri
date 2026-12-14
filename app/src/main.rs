@@ -1530,7 +1530,7 @@ fn main() {
         })
         .manage(bridge)
         .manage(panes)
-        .manage(gpu::Painters::new(gpu::policy()))
+        .manage(gpu::Painters::new(gpu::policy()).with_checks(gpu::checks))
         .manage(update::Pending::default())
         .manage(caffeine::new())
         .invoke_handler(tauri::generate_handler![

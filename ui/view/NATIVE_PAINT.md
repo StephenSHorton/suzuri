@@ -54,7 +54,29 @@ tauri::Builder::default()
 ```
 
 `Policy::default()` lets every window start a painter, and any value other
-than `"native"` turns it off.
+than `"native"` (or `"gpu"`, native painting forced by hand) turns it off.
+
+**A painter that shows nothing** (since rsz-gpu 0.2.2). It hands painting
+back to the page by itself, as for any failure, and logs
+`paint: page (fallback: <reason>) in <label>`:
+
+- its start has not answered in 20 s, or failed;
+- the window can be seen and a pane is placed, but no frame has reached the
+  screen in 12 s;
+- on Windows only, three looks at the window find it bare where the painter
+  drew. Something else there (a dialog over the page) does not count. macOS would need the screen recording permission for
+  that, so there only the first two are watched.
+
+`Painters::new(policy).with_checks(|| !forced_by_hand())` turns this off for
+a window whose user forced native painting. Suzuri does so for
+`"paint": "gpu"` in the settings file and for `RSZ_PAINT=gpu`. The log also
+names the graphics chip and the time to the first frame.
+
+**Order.** A layout may name a pane before `Painters::pane` adds it (a page
+that knows its panes' ids before they attach), and a pane may be added again
+under the same id: either takes its place from the last layout. Before 0.2.2
+such a pane was never drawn, with no error, because the page sends a layout
+only when it changes (horton#1927).
 
 3. **When a pane opens** in webview `label`, before its shell can send a
    frame:

@@ -58,10 +58,13 @@ pub const UI_MODE_LABELS: &[&str] = &["Dark", "Light", "System"];
 /// code in the theme's colours. The first is the default.
 pub const AMBIENTS: &[&str] = &["none", "rain"];
 /// Who draws the terminal's cells: "native", the app's own GPU painter
-/// (Suzuri on macOS), or "page", the webview's canvases. The first is the
-/// default; a system or build with no native painter uses the page either
-/// way.
-pub const PAINTERS: &[&str] = &["native", "page"];
+/// (macOS and Windows), or "page", the webview's canvases. The first is
+/// the default; a system or build with no native painter uses the page
+/// either way. "gpu", set by hand only, is native painting forced: no
+/// fallback to the page when the painter seems to show nothing
+/// (horton#1927). Settings' switch shows it as on and writes "native" or
+/// "page".
+pub const PAINTERS: &[&str] = &["native", "page", "gpu"];
 /// Go suzuri's terminal theme and ANSI map, replaced by ui_theme: dropped
 /// from the file on load.
 const RETIRED_KEYS: &[&str] = &["theme", "shell_ansi_map"];

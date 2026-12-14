@@ -73,6 +73,28 @@ impl Target {
             raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(self.0)),
         }
     }
+
+    pub(crate) fn looker(&self) -> Looker {
+        Looker
+    }
+}
+
+/// The painter cannot read its window back here without the screen
+/// recording permission, so it never looks (shown.rs): only the wait for a
+/// first frame is watched.
+pub(crate) const LOOKS: bool = false;
+
+/// No look at the window on macOS (see [`LOOKS`]).
+pub(crate) struct Looker;
+
+impl Looker {
+    pub(crate) fn look(
+        &self,
+        _drawn: crate::shown::Image,
+        _areas: &[(u32, u32, u32, u32)],
+    ) -> crate::shown::Look {
+        crate::shown::Look::Unknown
+    }
 }
 
 /// wgpu's backend here.

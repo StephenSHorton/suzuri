@@ -61,6 +61,8 @@ mod ink;
 mod mac;
 #[cfg(painter)]
 mod render;
+#[cfg_attr(not(painter), allow(dead_code))]
+mod shown;
 #[cfg(all(painter, windows))]
 mod win;
 
@@ -186,6 +188,10 @@ pub(crate) struct PaneState {
 
 pub(crate) struct State {
     pub panes: HashMap<u32, PaneState>,
+    /// The page's last layout, whole: a pane added after it was sent takes
+    /// its place from here ([`Gpu::add_pane`]). The page sends a layout only
+    /// when it changes, so one that came first is never sent again.
+    pub places: HashMap<u32, Place>,
     pub style: Option<Style>,
     /// Bumped on every style change that needs the glyphs drawn again.
     pub style_gen: u64,
@@ -213,6 +219,13 @@ pub(crate) struct State {
     /// Shared::stall when a wait for a drawable starts).
     #[cfg_attr(not(painter), allow(dead_code))]
     pub watch_idle: bool,
+    /// The render thread is looking at what the window shows (shown.rs):
+    /// as with a long wait, frames are answered at once until it is done.
+    pub holding: bool,
+    /// Whether the painter watches that its frames reach the screen, and
+    /// fails when they don't (shown.rs). Off when native painting was
+    /// forced ([`Gpu::set_checks`]).
+    pub checks: bool,
 }
 
 /// How long the render thread may wait for a drawable before the frames
@@ -222,10 +235,11 @@ pub(crate) struct State {
 pub(crate) const STALL: Duration = Duration::from_millis(100);
 
 impl State {
-    /// The render thread has waited for a drawable for STALL or more, or
-    /// is backing off before it asks again.
+    /// The render thread has waited for a drawable for STALL or more, is
+    /// backing off before it asks again, or is looking at the window.
     pub(crate) fn stalled(&self, now: Instant) -> bool {
         self.backing_off
+            || self.holding
             || self
                 .acquiring
                 .is_some_and(|a| now.saturating_duration_since(a) >= STALL)
@@ -252,6 +266,15 @@ impl State {
     #[cfg_attr(not(any(painter, test)), allow(dead_code))]
     pub(crate) fn backed_off(&mut self) {
         self.backing_off = false;
+    }
+
+    /// Someone should be seeing a pane: the window can be seen and at least
+    /// one pane is placed (shown.rs counts the wait for a first frame only
+    /// then). Not [`State::drawing`]: a look or a size that never came is a
+    /// painter that shows nothing too.
+    #[cfg_attr(not(painter), allow(dead_code))]
+    pub(crate) fn showing(&self) -> bool {
+        self.visible && self.panes.values().any(|p| p.place.is_some())
     }
 
     pub(crate) fn drawing(&self) -> bool {
@@ -330,6 +353,8 @@ pub(crate) struct Shared {
     /// to be released (Shared::release_view).
     #[cfg(painter)]
     pub render: Mutex<RenderLife>,
+    /// The graphics chip the painter draws with, once it has one.
+    pub adapter: Mutex<String>,
 }
 
 /// Whether the render thread runs, for the painter's view: wgpu's surface
@@ -481,6 +506,7 @@ impl Gpu {
         Arc::new(Shared {
             st: Mutex::new(State {
                 panes: HashMap::new(),
+                places: HashMap::new(),
                 style: None,
                 style_gen: 0,
                 size: (0, 0),
@@ -494,12 +520,15 @@ impl Gpu {
                 acquiring: None,
                 backing_off: false,
                 watch_idle: false,
+                holding: false,
+                checks: true,
             }),
             wake: Condvar::new(),
             stall: Condvar::new(),
             on_failed: Mutex::new(None),
             #[cfg(painter)]
             render: Mutex::new(RenderLife::default()),
+            adapter: Mutex::new(String::new()),
         })
     }
 
@@ -577,13 +606,19 @@ impl Gpu {
         Err("native painting is only on macOS and Windows".into())
     }
 
-    /// A pane whose frames will come through [`Gpu::frame`].
+    /// A pane whose frames will come through [`Gpu::frame`]. The page may
+    /// have said where it is already (a page that knows its panes' ids
+    /// before they attach, or a pane attached again): it is drawn there.
+    /// Without this such a pane was never drawn, and nothing failed: black
+    /// terminals in Hearth's drawer (horton#1927).
     pub fn add_pane(&self, id: u32, painted: Painted) {
-        self.sh.st.lock().panes.insert(
+        let mut st = self.sh.st.lock();
+        let place = st.places.get(&id).copied();
+        st.panes.insert(
             id,
             PaneState {
                 grid: grid::Grid::default(),
-                place: None,
+                place,
                 out: Arc::new(Out::new(painted)),
                 pending: None,
                 ticket: 0,
@@ -708,9 +743,10 @@ impl Gpu {
             st.size = size;
             st.top = top;
         }
-        let by_id: HashMap<u32, Place> = places.iter().map(|p| (p.id, *p)).collect();
-        for (id, p) in st.panes.iter_mut() {
-            p.place = by_id.get(id).copied();
+        st.places = places.iter().map(|p| (p.id, *p)).collect();
+        let State { panes, places, .. } = &mut *st;
+        for (id, p) in panes.iter_mut() {
+            p.place = places.get(id).copied();
         }
         st.dirty = true;
         self.sh.wake.notify_one();
@@ -772,6 +808,23 @@ impl Gpu {
         self.sh.fail(why.into());
     }
 
+    /// Whether the painter watches that its frames reach the screen, and
+    /// fails (as a GPU error would, [`Gpu::on_failed`]) when it has had
+    /// something to draw for a while without one frame on screen, or, where
+    /// it can read its window back (Windows), when the window does not show
+    /// what it drew. On by default; turn it off when native painting was
+    /// forced, so it keeps painting whatever it sees.
+    pub fn set_checks(&self, on: bool) {
+        let mut st = self.sh.st.lock();
+        st.checks = on;
+        self.sh.wake.notify_one();
+    }
+
+    /// The graphics chip the painter draws with ("" before it has one).
+    pub fn adapter(&self) -> String {
+        self.sh.adapter.lock().clone()
+    }
+
     /// Why the painter stopped for good, if it has (see [`Gpu::on_failed`]).
     pub fn failed(&self) -> Option<String> {
         self.sh.st.lock().failed.clone()
@@ -798,6 +851,45 @@ impl Gpu {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn placed(g: &Gpu, id: u32) -> Option<[f32; 4]> {
+        g.sh.st.lock().panes[&id].place.map(|p| p.fill)
+    }
+
+    /// horton#1927: Hearth's drawer sends the layout as its panes mount,
+    /// and each attaches to its shell after that. The layout is not sent
+    /// again (it has not changed), so the pane takes its place from it.
+    #[test]
+    fn a_pane_added_after_its_layout_is_placed() {
+        let g = Gpu {
+            sh: Gpu::shared(),
+            #[cfg(painter)]
+            view: None,
+        };
+        let at = |id, x| Place {
+            id,
+            fill: [x, 0.0, 100.0, 50.0],
+            ..Default::default()
+        };
+        g.layout(&[at(1, 0.0), at(2, 100.0)], 50.0);
+        for id in [1, 2, 4] {
+            g.add_pane(id, Arc::new(|_| {}));
+        }
+        assert_eq!(placed(&g, 1), Some([0.0, 0.0, 100.0, 50.0]));
+        assert_eq!(placed(&g, 2), Some([100.0, 0.0, 100.0, 50.0]));
+        // On a tab behind: the page did not list it.
+        assert_eq!(placed(&g, 4), None);
+        // Attached again under the same id, the layout unchanged.
+        g.remove_pane(1);
+        g.add_pane(1, Arc::new(|_| {}));
+        assert_eq!(placed(&g, 1), Some([0.0, 0.0, 100.0, 50.0]));
+        // No longer listed (its tab went behind), then attached again.
+        g.layout(&[at(4, 0.0)], 50.0);
+        assert_eq!(placed(&g, 1), None);
+        g.add_pane(1, Arc::new(|_| {}));
+        assert_eq!(placed(&g, 1), None);
+        assert!(placed(&g, 4).is_some());
+    }
 
     /// A painter with no window: frames, reports and failure, no drawing.
     fn headless() -> Gpu {

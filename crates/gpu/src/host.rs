@@ -64,12 +64,12 @@ pub struct Policy {
 }
 
 impl Default for Policy {
-    /// Every window may start a painter; any value but "native" turns it
-    /// off.
+    /// Every window may start a painter; any value but "native" (or
+    /// "gpu", native forced by hand) turns it off.
     fn default() -> Self {
         Policy {
             start: Box::new(|| Ok(())),
-            steps_aside: Box::new(|paint| paint != "native"),
+            steps_aside: Box::new(|paint| !matches!(paint, "native" | "gpu")),
         }
     }
 }
@@ -80,6 +80,17 @@ impl Painters {
             policy,
             ..Default::default()
         }
+    }
+
+    /// Whether a painter that starts watches that its frames reach the
+    /// screen, and hands painting back to the page when they don't (no
+    /// frame on screen in time, or, on Windows, a window that does not
+    /// show what it drew: `Gpu::set_checks`). Asked at each start; on
+    /// without this. Answer false when native painting was forced by hand,
+    /// so a painter that seems to show nothing keeps painting.
+    pub fn with_checks(mut self, checks: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.checks = Some(Box::new(checks));
+        self
     }
 }
 
@@ -202,6 +213,9 @@ pub struct Painters {
     #[cfg(painter)]
     failed: Mutex<HashMap<String, native::Painter>>,
     slots: Mutex<HashMap<u32, Arc<Slot>>>,
+    /// See [`Painters::with_checks`]; None: always on.
+    #[cfg_attr(not(painter), allow(dead_code))]
+    checks: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Painters {
@@ -339,7 +353,12 @@ pub async fn gpu_start(
     (painters.policy.start)()?;
     #[cfg(painter)]
     {
-        native::start(app, webview, painters.inner(), font).await
+        let label = webview.label().to_string();
+        let r = native::start(app, webview, painters.inner(), font).await;
+        if let Err(why) = &r {
+            log::warn!("paint: page (fallback: {why}) in {label}");
+        }
+        r
     }
     #[cfg(not(painter))]
     {
@@ -582,7 +601,8 @@ fn hand_back(app: &tauri::AppHandle, label: &str, reason: &str, off: bool) -> bo
     if off {
         log::info!("gpu painter in {label} {reason}, the page paints");
     } else {
-        log::warn!("gpu painter in {label} failed, the page paints again: {reason}");
+        // The one line a report of blank terminals needs, in any app.
+        log::warn!("paint: page (fallback: {reason}) in {label}");
     }
     painters.failed.lock().insert(label.to_string(), p.clone());
     let gpu = p.gpu.clone();
@@ -606,7 +626,39 @@ mod native {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
     use tauri::{Manager, Webview};
+
+    /// How long a start may take to answer before the page paints instead
+    /// (not when native painting was forced). Pages wait for it before they
+    /// show a pane, so one that never answered left them with none.
+    const START: Duration = Duration::from_secs(20);
+
+    /// The start's answer, waited for at most `limit`. `gave_up` is set when
+    /// nobody waits any more; the sender sends with it held, so an answer is
+    /// either taken here or the sender undoes it, never lost in between.
+    pub(super) fn answer<T>(
+        rx: &std::sync::mpsc::Receiver<Result<T, String>>,
+        limit: Option<Duration>,
+        gave_up: &Mutex<bool>,
+    ) -> Result<T, String> {
+        use std::sync::mpsc::RecvTimeoutError::*;
+        let Some(limit) = limit else {
+            return rx.recv().map_err(|e| e.to_string())?;
+        };
+        match rx.recv_timeout(limit) {
+            Ok(r) => r,
+            Err(Timeout) => {
+                let mut gone = gave_up.lock();
+                // It may have answered just now.
+                rx.try_recv().unwrap_or_else(|_| {
+                    *gone = true;
+                    Err(format!("its start did not answer in {} s", limit.as_secs()))
+                })
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
 
     /// One window's painter, and whether its panes' frames still go to it
     /// (false once the page has taken painting back after a failure).
@@ -667,6 +719,8 @@ mod native {
         }
         let font = self::font(&app, &font)?;
         let (tx, rx) = std::sync::mpsc::channel::<Result<Gpu, String>>();
+        let gave_up = Arc::new(Mutex::new(false));
+        let gave_up2 = Arc::clone(&gave_up);
         webview
             .with_webview(move |pw| {
                 // On the main thread, with the WKWebView (macOS) or the
@@ -681,16 +735,39 @@ mod native {
                     let _ = (pw, font);
                     Err("no native painter on this system".into())
                 };
-                // Nobody waits any more (the page went away): undo it.
-                if let Err(std::sync::mpsc::SendError(Ok(g))) = tx.send(r) {
+                // Nobody waits any more (the page went away, or the start
+                // took too long): undo it.
+                let gone = gave_up2.lock();
+                let late = if *gone {
+                    Some(r)
+                } else {
+                    tx.send(r).err().map(|e| e.0)
+                };
+                drop(gone);
+                if let Some(Ok(g)) = late {
                     g.close();
                 }
             })
             .map_err(|e| e.to_string())?;
-        let gpu = tauri::async_runtime::spawn_blocking(move || rx.recv())
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())??;
+        // horton#1927: it watches that its frames reach the screen, and that
+        // its start answers, unless native painting was forced. A start that
+        // answers too late finds nobody waiting and is undone (above).
+        let checks = painters.checks.as_ref().is_none_or(|c| c());
+        let gpu = tauri::async_runtime::spawn_blocking(move || {
+            answer(&rx, checks.then_some(START), &gave_up)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        gpu.set_checks(checks);
+        log::info!(
+            "gpu painter in {label}: started on {}{}",
+            gpu.adapter(),
+            if checks {
+                ""
+            } else {
+                " (forced: no fallback to the page)"
+            }
+        );
         let painter = Painter {
             gpu: gpu.clone(),
             routed: Arc::new(AtomicBool::new(true)),
@@ -792,6 +869,7 @@ mod tests {
         assert!((p.start)().is_ok());
         assert!((p.steps_aside)("page"));
         assert!(!(p.steps_aside)("native"));
+        assert!(!(p.steps_aside)("gpu"));
     }
 
     #[test]
@@ -863,6 +941,27 @@ mod tests {
         assert_eq!(v["id"], 3);
         assert_eq!(v["seq"], 9);
         assert_eq!(v["history"], 6);
+    }
+
+    /// A stand-in painter whose start never answers: the page is told, and
+    /// the late painter finds nobody waiting (its view is taken out).
+    #[cfg(painter)]
+    #[test]
+    fn a_start_that_never_answers_is_given_up_on() {
+        use super::native::answer;
+        let (tx, rx) = std::sync::mpsc::channel::<Result<u8, String>>();
+        let gone = Mutex::new(false);
+        let why = answer(&rx, Some(Duration::from_millis(20)), &gone).unwrap_err();
+        assert!(why.contains("did not answer"), "{why}");
+        assert!(*gone.lock(), "a late painter is undone by its sender");
+        let gone = Mutex::new(false);
+        drop(rx);
+        assert!(tx.send(Ok(1)).is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(7)).unwrap();
+        assert_eq!(answer(&rx, Some(Duration::from_secs(1)), &gone), Ok(7));
+        tx.send(Err::<u8, _>("no GPU".to_string())).unwrap();
+        assert_eq!(answer(&rx, None, &gone), Err("no GPU".into()));
     }
 
     #[cfg(painter)]
