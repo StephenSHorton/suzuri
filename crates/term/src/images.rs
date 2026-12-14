@@ -178,6 +178,13 @@ impl Images {
         });
     }
 
+    /// Remove only the placement so a later a=p can reuse the same bitmap.
+    pub fn kitty_unplace(&mut self, kid: u32) {
+        if let Some(&(_, id, _, _)) = self.kitty.iter().find(|k| k.0 == kid) {
+            self.shown.retain(|s| s.image != id);
+        }
+    }
+
     /// Kitty a=d: one image (by Kitty id) or all of them.
     pub fn kitty_delete(&mut self, kid: Option<u32>, out: &mut Changes) {
         let gone: Vec<u32> = self

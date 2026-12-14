@@ -32,17 +32,20 @@ export class PaneImages {
   async add(m) {
     if (this.dead) return
     const p = decode(m).then((bitmap) => {
-      // A decode still running at destroy() ends here: close its bitmap.
-      if (this.dead) { bitmap.close?.(); return }
+      // The preview may have closed or been replaced during decoding.
+      if (this.waiting.get(m.id) !== p) { bitmap.close?.(); return }
       this.images.set(m.id, { bitmap, name: m.name, path: m.path })
       this.waiting.delete(m.id)
       this.draw()
-    }).catch(() => this.waiting.delete(m.id))
+    }).catch(() => {
+      if (this.waiting.get(m.id) === p) this.waiting.delete(m.id)
+    })
     this.waiting.set(m.id, p)
   }
 
   drop(ids) {
     for (const id of ids) {
+      this.waiting.delete(id)
       this.images.get(id)?.bitmap.close?.()
       this.images.delete(id)
     }
