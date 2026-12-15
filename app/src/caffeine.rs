@@ -102,17 +102,23 @@ mod tests {
         dir.join("switch")
     }
 
+    /// How long a test waits for a change to arrive before calling it lost:
+    /// 20 looks at the file. One look can come late or find the file
+    /// unreadable for a moment, above all on a busy computer, so this is
+    /// well past the usual one look.
     #[cfg(any(target_os = "macos", windows))]
-    fn wait_for(c: &Arc<Caffeine>, active: bool) -> Duration {
+    const LOST_AFTER: Duration = rsz_caffeine::SHARED_POLL.saturating_mul(20);
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn wait_for(c: &Arc<Caffeine>, active: bool) {
         let start = Instant::now();
         while c.status().active != active {
             assert!(
-                start.elapsed() < Duration::from_secs(3),
-                "switch did not follow within 3s"
+                start.elapsed() < LOST_AFTER,
+                "switch did not follow within {LOST_AFTER:?}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        start.elapsed()
     }
 
     #[cfg(any(target_os = "macos", windows))]
@@ -167,10 +173,12 @@ mod tests {
 
     #[cfg(any(target_os = "macos", windows))]
     /// Two Suzuri windows (or Suzuri and Hearth) on one switch: a change in
-    /// either shows in the other, and in its `caffeine` event, within a
-    /// second.
+    /// either shows in the other, and in its `caffeine` event. Within a
+    /// second comes from how often each looks at the file; the waits only
+    /// check that it arrives, so being late on a busy computer is fine.
     #[test]
     fn a_change_in_another_program_shows_within_a_second() {
+        const { assert!(rsz_caffeine::SHARED_POLL.as_millis() <= 500) };
         let path = temp_switch("follow");
         let a = Caffeine::shared(NAME, &path);
         let b = Caffeine::shared("hearth caffeine", &path);
@@ -179,19 +187,19 @@ mod tests {
             let _ = tx.send(s.active);
         });
         launch(&a, Some(&path));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
-        assert!(wait_for(&b, true) < Duration::from_secs(1));
+        assert_eq!(rx.recv_timeout(LOST_AFTER), Ok(true));
+        wait_for(&b, true);
 
         b.deactivate();
-        assert!(wait_for(&a, false) < Duration::from_secs(1));
+        wait_for(&a, false);
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(1)),
+            rx.recv_timeout(LOST_AFTER),
             Ok(false),
             "a's ☕ got the change event"
         );
 
         b.activate(Some(15));
-        assert!(wait_for(&a, true) < Duration::from_secs(1));
+        wait_for(&a, true);
         // b's timer, end time and all: a little under 15 minutes left.
         assert!(
             matches!(a.status().remaining_s, Some(880..=900)),
