@@ -12,7 +12,8 @@ import { isOpen as panelOpen } from "./panel.js"
 import "./aicontrol.js"
 import "./layout_tools.js"
 import "./pane_drag.js"
-import { neighbor, swapPanes } from "./view/layout_ops.js"
+import { buildPaneLayout } from "./pane_layout.js"
+import { leafOf, neighbor, parentOf, removePane, swapPanes } from "./view/layout_ops.js"
 import { InputBar, PROMPT, barKey, displayPath } from "./bar.js"
 import { shortcut, chordLabel } from "./shortcuts.js"
 import { Palette } from "./palette.js"
@@ -969,30 +970,11 @@ function tabLabel(t) {
 }
 
 function render(tab = activeTab) {
-  const build = (node) => {
-    if (node.pane) return node.pane.el
-    const d = document.createElement("div")
-    d.className = `split ${node.dir}`
-    // Weight each side by the panes it holds along this direction, so
-    // repeated splits come out equal instead of halving.
-    const span = (n) => (n.pane || n.dir !== node.dir ? 1 : span(n.a) + span(n.b))
-    const a = build(node.a), b = build(node.b)
-    // A ratio (set by grow/shrink/equalize, ui/view/layout_ops.js) wins.
-    const wa = node.ratio != null ? node.ratio : span(node.a)
-    const wb = node.ratio != null ? 1 - node.ratio : span(node.b)
-    a.style.flex = `${wa} 1 0`
-    b.style.flex = `${wb} 1 0`
-    d.append(a, b)
-    return d
-  }
-  // Moving the panes' elements (build() puts them in new split boxes) takes
+  // Moving the panes' elements (buildPaneLayout() puts them in new split boxes) takes
   // the focus off a pane's textarea; it goes back after (the one textarea
-  // suzuri had never moved). Read before build() moves anything.
+  // suzuri had never moved). Read before layout moves anything.
   const had = document.activeElement
-  // Maximized: only that pane shows; the others stay alive, detached.
-  const top = tab.zoomed ? tab.zoomed.el : tab.tree ? build(tab.tree) : ""
-  if (tab.zoomed) tab.zoomed.el.style.flex = "1 1 0"
-  tab.el.replaceChildren(top)
+  tab.el.replaceChildren(buildPaneLayout(tab))
   if (had && had !== document.activeElement && had.isConnected && had.closest?.(".rsz-view")) had.focus({ preventScroll: true })
   tab.el.classList.toggle("zoomed", !!tab.zoomed)
   // A tab's only pane has no title row (tabs.css).
@@ -1000,18 +982,6 @@ function render(tab = activeTab) {
   for (const p of panes) p.el.classList.toggle("solo", panes.length === 1)
   renderStrip()
   gpuChanged() // panes moved, came or went (a move need not resize them)
-}
-
-function findParent(node, target, parent = null) {
-  if (node === target) return parent
-  if (node.pane) return undefined
-  return findParent(node.a, target, node) ?? findParent(node.b, target, node)
-}
-function leafOf(pane, node = pane?.tab?.tree) {
-  if (!node) return null
-  if (node.pane === pane) return node
-  if (node.pane) return null
-  return leafOf(pane, node.a) || leafOf(pane, node.b)
 }
 
 // Put `p` into `tab` next to `pane` (or as its only pane).
@@ -1023,7 +993,7 @@ function placePane(p, dir, pane, tab) {
   }
   // Its first split freezes the tab's strip name.
   if (tab.tree.pane) tab.sticky = stickyAt(tab.name, tab.sticky, tab.focused?.label() || "shell")
-  const leaf = leafOf(pane ?? allPanes(tab.tree).at(-1), tab.tree)
+  const leaf = leafOf(tab.tree, pane ?? allPanes(tab.tree).at(-1))
   const old = { pane: leaf.pane }
   delete leaf.pane
   leaf.dir = dir
@@ -1031,21 +1001,17 @@ function placePane(p, dir, pane, tab) {
   leaf.b = { pane: p }
 }
 
-// Take `pane` out of its tab's tree. Returns false when it was the only one.
+// Take `pane` out of its tab's tree. Returns false if already detached.
 function detachPane(pane) {
   const tab = pane.tab
-  const leaf = leafOf(pane)
-  if (!leaf) return false
-  if (tab.zoomed) tab.zoomed = null
-  const parent = findParent(tab.tree, leaf)
-  if (!parent) {
-    tab.tree = null
+  const parent = parentOf(tab.tree, pane)
+  if (!parent && tab.tree?.pane !== pane) return false
+  tab.zoomed = null
+  tab.tree = removePane(tab.tree, pane)
+  if (!tab.tree) {
     tab.sticky = ""
     return true
   }
-  const sibling = parent.a === leaf ? parent.b : parent.a
-  for (const k of ["pane", "dir", "a", "b"]) delete parent[k]
-  Object.assign(parent, sibling)
   if (tab.focused === pane) tab.focused = allPanes(parent)[0]
   if (tab.tree.pane) tab.sticky = "" // one pane left: follow it again
   return true
