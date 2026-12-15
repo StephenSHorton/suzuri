@@ -19,6 +19,8 @@ pub struct EchoFilter {
     /// Matched the command; dropping through the newline.
     to_newline: bool,
     armed: bool,
+    /// Text came that is not the echo (blanks aside).
+    strayed: bool,
     seen: usize,
     /// Bytes of a partial match (and escapes inside it), released on a
     /// mismatch.
@@ -70,6 +72,18 @@ impl EchoFilter {
 
     pub fn armed(&self) -> bool {
         self.armed
+    }
+
+    /// Part of the echo has come, and not yet its end: the shell may still
+    /// be reading the line.
+    pub fn partway(&self) -> bool {
+        self.armed && (self.pos > 0 || self.to_newline)
+    }
+
+    /// The shell printed something else than the echo since the line was
+    /// sent. Escapes and blanks (a blank prompt, a cleared row) don't count.
+    pub fn strayed(&self) -> bool {
+        self.strayed
     }
 
     /// Armed, or holding bytes still to give back.
@@ -197,6 +211,7 @@ impl EchoFilter {
             self.held.extend_from_slice(bytes);
             return;
         }
+        self.strayed |= c.is_none_or(|c| !c.is_whitespace());
         // Inside a redraw a stray character drops the frame rather than
         // printing a half-painted echo.
         if self.redraw && self.pos > 0 {
@@ -377,6 +392,22 @@ fn utf8_len(b: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_text_strays_and_the_shells_own_frames_do_not() {
+        let mut f = EchoFilter::default();
+        f.arm("cmd.exe /d");
+        let mut out = Vec::new();
+        // What ConPTY sends of itself, and the blank prompt coming late.
+        f.feed(b"\x1b[?25l\x1b[2;1H \x1b]0;title\x07\r\n", &mut out);
+        assert!(f.armed() && !f.strayed() && !f.partway());
+        f.feed(b"\x1b[93mcm\x1b[m\x1b[2;1Hcmd.", &mut out);
+        assert!(f.partway() && !f.strayed());
+        f.feed(b"x", &mut out);
+        assert!(f.armed() && f.strayed());
+        f.arm("next");
+        assert!(!f.strayed() && !f.partway(), "a new line starts over");
+    }
 
     fn run(cmd: &str, parts: &[&[u8]]) -> (Vec<u8>, bool) {
         let mut f = EchoFilter::default();
