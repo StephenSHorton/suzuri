@@ -6,6 +6,9 @@
 //! - reports the working directory at every prompt: `OSC 7878;cwd=<path> BEL`;
 //! - marks a command starting (`OSC 7879;start BEL`, from preexec) and
 //!   finishing (`OSC 7879;done;<exit>;<base64 command> BEL`, from precmd);
+//! - on PowerShell, marks its line editor handing over a line (`OSC
+//!   7879;took BEL`), and says before a prompt's cwd mark that it will
+//!   (`OSC 7879;takes BEL`): keys sent before that would be the editor's;
 //! - after a command, hands the bar what was typed while it ran and nothing
 //!   read: `OSC 7878;typeahead=<base64> BEL`, before the cwd mark. The hook
 //!   reads it out of the tty, so the shell's line editor never gets it.
@@ -37,6 +40,11 @@ pub enum ShellEvent {
     /// A command started (preexec): a program owns the keyboard until the
     /// next prompt.
     Start,
+    /// PowerShell's line editor has read a line and reads no further: keys
+    /// sent from now on go to the command.
+    TookLine,
+    /// The prompt coming now will send TookLine.
+    TakesLines,
     /// A command finished, with its exit status and command line when known.
     Done { exit: Option<i32>, command: String },
     /// A shell with its own marks (133/633) started a command (true) or
@@ -70,11 +78,13 @@ const MAX_OSC: usize = 64 * 1024;
 
 /// Only these forms are ours. `7879;image=` (inline images, #288) and any
 /// other 7879 kind pass through to the next filter.
-const PREFIXES: [&[u8]; 8] = [
+const PREFIXES: [&[u8]; 10] = [
     b"\x1b]7878;cwd=",
     b"\x1b]7878;typeahead=",
     b"\x1b]7879;start",
     b"\x1b]7879;done",
+    b"\x1b]7879;took",
+    b"\x1b]7879;takes",
     b"\x1b]133;",
     b"\x1b]633;",
     b"\x1b]7;",
@@ -236,6 +246,8 @@ fn parse(s: &str) -> Option<ShellEvent> {
     let mut parts = rest.splitn(3, ';');
     match parts.next()? {
         "start" => Some(ShellEvent::Start),
+        "took" => Some(ShellEvent::TookLine),
+        "takes" => Some(ShellEvent::TakesLines),
         "done" => {
             let exit = parts.next().and_then(|e| e.trim().parse().ok());
             let command = parts.next().map(decode_b64).unwrap_or_default();
@@ -730,11 +742,17 @@ const PWSH_KEEP: &str = "$global:RszUserPrompt = $function:prompt; function glob
 /// dropped). Not with the person's own prompt kept (`RszUserPrompt` set):
 /// the keys stay theirs.
 ///
+/// PSConsoleHostReadLine, the function PowerShell calls for each line
+/// (PSReadLine's), is wrapped to say when it returns (`took`): only then
+/// are keys safe from PSReadLine, which reads ahead (horton#1934). Looked at
+/// before every prompt, since a module loaded again brings its own back.
+/// Its call stays first in the wrapper: PSReadLine looks at `$?`.
+///
 /// A restored pane's old text (hearth#916, #950) is printed by the shell
 /// itself after Clear-Host, from the file [`PREAMBLE_ENV`] names: ConPTY
 /// starts from a blank screen and draws by absolute row, so text put on
 /// our screen before it would be painted over.
-const PWSH_PROMPT: &str = "function global:prompt { $ok=$?; $native=$global:LASTEXITCODE; try { $h=Get-History -Count 1 -ErrorAction SilentlyContinue; if ($h -and $h.Id -ne $global:RszHist) { $global:RszHist=$h.Id; $ec=0; if (-not $ok) { if ($native) { $ec=[int]$native } else { $ec=1 } }; $b64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$h.CommandLine)); $e=[char]27; $b=[char]7; [Console]::Out.Write(('{0}]7879;done;{1};{2}{3}' -f $e,$ec,$b64,$b)); if (-not $global:RszUserPrompt) { try { $t=''; while ([Console]::KeyAvailable) { $k=[Console]::ReadKey($true); if ($k.KeyChar -ne [char]0) { $t+=$k.KeyChar } }; if ($t) { [Console]::Out.Write(($e+']7878;typeahead='+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t))+$b)) } } catch {} } }; $p=(Get-Location).ProviderPath; if(-not $p){$p=(Get-Location).Path}; $e=[char]27; $b=[char]7; [Console]::Out.Write(($e+']7878;cwd='+$p+$b)) } catch {}; ' ' }; Clear-Host; if ($env:RSZ_PREAMBLE) { try { $Host.UI.Write([IO.File]::ReadAllText($env:RSZ_PREAMBLE, [Text.Encoding]::UTF8)); Remove-Item -LiteralPath $env:RSZ_PREAMBLE -ErrorAction SilentlyContinue } catch {}; Remove-Item Env:RSZ_PREAMBLE -ErrorAction SilentlyContinue }";
+const PWSH_PROMPT: &str = "function global:prompt { $ok=$?; $native=$global:LASTEXITCODE; try { $h=Get-History -Count 1 -ErrorAction SilentlyContinue; if ($h -and $h.Id -ne $global:RszHist) { $global:RszHist=$h.Id; $ec=0; if (-not $ok) { if ($native) { $ec=[int]$native } else { $ec=1 } }; $b64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$h.CommandLine)); $e=[char]27; $b=[char]7; [Console]::Out.Write(('{0}]7879;done;{1};{2}{3}' -f $e,$ec,$b64,$b)); if (-not $global:RszUserPrompt) { try { $t=''; while ([Console]::KeyAvailable) { $k=[Console]::ReadKey($true); if ($k.KeyChar -ne [char]0) { $t+=$k.KeyChar } }; if ($t) { [Console]::Out.Write(($e+']7878;typeahead='+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t))+$b)) } } catch {} } }; if (-not $global:RszUserPrompt) { try { $f=$function:PSConsoleHostReadLine; if ($f) { if (-not $f.ToString().Contains('RszReadLine')) { $global:RszReadLine=$f; function global:PSConsoleHostReadLine { [System.Diagnostics.DebuggerHidden()] param() & $global:RszReadLine; [Console]::Out.Write(([char]27+']7879;took'+[char]7)) } }; [Console]::Out.Write(([char]27+']7879;takes'+[char]7)) } } catch {} }; $p=(Get-Location).ProviderPath; if(-not $p){$p=(Get-Location).Path}; $e=[char]27; $b=[char]7; [Console]::Out.Write(($e+']7878;cwd='+$p+$b)) } catch {}; ' ' }; Clear-Host; if ($env:RSZ_PREAMBLE) { try { $Host.UI.Write([IO.File]::ReadAllText($env:RSZ_PREAMBLE, [Text.Encoding]::UTF8)); Remove-Item -LiteralPath $env:RSZ_PREAMBLE -ErrorAction SilentlyContinue } catch {}; Remove-Item Env:RSZ_PREAMBLE -ErrorAction SilentlyContinue }";
 
 #[cfg(test)]
 mod tests {
@@ -758,6 +776,24 @@ mod tests {
             ev,
             vec![ShellEvent::Cwd("/tmp/x y".into()), ShellEvent::Start]
         );
+    }
+
+    #[test]
+    fn powershell_line_marks() {
+        let whole: &[u8] = b"a\x1b]7879;takes\x07\x1b]7878;cwd=C:\\x\x07b\x1b]7879;took\x07c";
+        for cut in 0..whole.len() {
+            let (out, ev) = run(&[&whole[..cut], &whole[cut..]]);
+            assert_eq!(out, b"abc", "cut at {cut}");
+            assert_eq!(
+                ev,
+                vec![
+                    ShellEvent::TakesLines,
+                    ShellEvent::Cwd("C:\\x".into()),
+                    ShellEvent::TookLine
+                ],
+                "cut at {cut}"
+            );
+        }
     }
 
     #[test]

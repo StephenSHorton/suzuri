@@ -120,6 +120,10 @@ struct ShellState {
     /// many whole lines at its start are typed into the pane again, and only
     /// the rest goes to the bar.
     run_ahead: usize,
+    /// The shell at this prompt says when it has taken a line (see Hold),
+    /// and the next prompt's answer, which comes just before its cwd mark.
+    says: bool,
+    says_next: bool,
 }
 
 impl ShellState {
@@ -204,6 +208,8 @@ pub enum State {
 
 enum Cmd {
     Write(Vec<u8>),
+    /// Hold::until is sooner than it was: look at it again.
+    HoldChanged,
     Resize,
     Close,
     ReaderEof,
@@ -266,16 +272,63 @@ struct Shared {
 /// (a paste comes in one go) and keeps those after the Enter for its next
 /// line, so keys typed right after a bar line never reach the command it
 /// starts (cmd, Read-Host): PowerShell runs them itself at the next prompt.
-/// After a bar line, the pane holds the keys typed next until PSReadLine has
-/// taken the line (its echo is done), a prompt comes, or HOLD_MAX passes.
+/// After a bar line, the pane holds the keys typed next until the shell says
+/// PSReadLine has taken the line, a prompt comes, or `until` passes.
+///
+/// On a busy computer that takes as long as it takes (horton#1934): it may
+/// be a while before PowerShell reads at all, and then it can read and paint
+/// the line one key at a time. Keys let go before its end are read with it.
+///
+/// A shell that does not say (`says` false: no PSReadLine, or no hooks) has
+/// taken the line when its echo is done. One that does may paint that early
+/// (pwsh 7's grey suggestions end in a cursor move), so there the end of the
+/// echo, like output that is not the echo, only shortens the wait: an
+/// unfinished line (`>>`) is echoed and not taken.
 #[derive(Default)]
 struct Hold {
     until: Option<Instant>,
     keys: Vec<u8>,
+    /// The shell says when it has taken the line (ShellEvent::TookLine).
+    says: bool,
+    /// When the output first ended or strayed from the echo.
+    strayed: Option<Instant>,
 }
 
-/// The longest keys wait for PowerShell to take a bar line.
-const HOLD_MAX: Duration = Duration::from_millis(500);
+/// How long the keys wait after output that is not the echo, and the most
+/// they do while more keeps coming. Also the wait on a shell with no prompt
+/// marks: the line may have gone to a program that echoes nothing.
+const HOLD_QUIET: Duration = Duration::from_millis(500);
+/// The same on a shell that says when it has taken the line.
+const HOLD_QUIET_SAYS: Duration = Duration::from_secs(2);
+const HOLD_STRAYED: Duration = Duration::from_secs(10);
+/// How long they wait for PowerShell to start, or go on with, the echo: only
+/// so that a hold always ends.
+const HOLD_SILENT: Duration = Duration::from_secs(30);
+
+impl Hold {
+    /// Output came and the line is not known to be taken. True when `until`
+    /// is sooner.
+    fn output(&mut self, echo: &EchoFilter, now: Instant) -> bool {
+        let Some(old) = self.until else {
+            return false;
+        };
+        let quiet = if self.says {
+            HOLD_QUIET_SAYS
+        } else {
+            HOLD_QUIET
+        };
+        let new = if echo.strayed() || !echo.armed() {
+            let first = *self.strayed.get_or_insert(now);
+            (now + quiet).min(first + HOLD_STRAYED)
+        } else if echo.partway() {
+            now + HOLD_SILENT
+        } else {
+            old
+        };
+        self.until = Some(new);
+        new < old
+    }
+}
 
 /// Let the held keys go to the PTY, ahead of any typed after them.
 fn release_hold(shared: &Shared, tx: &Sender<Cmd>) {
@@ -811,12 +864,23 @@ impl Pane {
             .into_bytes();
         line.push(b'\r');
         self.typing(&line);
+        let (wait, says) = {
+            let sh = self.shared.shell.lock();
+            let wait = if sh.integrated {
+                HOLD_SILENT
+            } else {
+                HOLD_QUIET
+            };
+            (wait, sh.says)
+        };
         let mut h = self.shared.hold.lock();
         if !h.keys.is_empty() {
             let _ = self.tx.send(Cmd::Write(std::mem::take(&mut h.keys)));
         }
         let _ = self.tx.send(Cmd::Write(line));
-        h.until = self.reads_ahead.then(|| Instant::now() + HOLD_MAX);
+        h.until = self.reads_ahead.then(|| Instant::now() + wait);
+        h.says = says;
+        h.strayed = None;
     }
 
     /// Input from the user: snaps the view back to the bottom. Before the
@@ -1128,9 +1192,13 @@ fn reader_loop(mut reader: Box<dyn Read + Send>, shared: Arc<Shared>, tx: Sender
                 let raw = std::mem::take(&mut clean);
                 echo.feed(&raw, &mut clean);
             }
-            // The echo is done: PSReadLine has taken the line.
-            if !echo.armed() {
+            // The echo is done: PSReadLine has taken the line, unless the
+            // shell says so itself.
+            if !echo.armed() && !shared.hold.lock().says {
                 release_hold(&shared, &tx);
+            } else if shared.hold.lock().output(&echo, Instant::now()) {
+                // The actor sleeps until the old time.
+                let _ = tx.send(Cmd::HoldChanged);
             }
         }
         // Then #288's protocols (notices, images) on what is left, ahead of
@@ -1185,9 +1253,12 @@ fn shell_marks(marks: &mut Vec<ShellEvent>, shared: &Shared, sink: &Sink, tx: &S
                     sh.started = false;
                     sh.foreign = false;
                     sh.prompts += 1;
+                    sh.says = std::mem::take(&mut sh.says_next);
                     sh.cwd = cwd;
                     release_hold(shared, tx);
                 }
+                ShellEvent::TakesLines => sh.says_next = true,
+                ShellEvent::TookLine => release_hold(shared, tx),
                 ShellEvent::Foreign(running) => sh.foreign = running,
                 // A custom prompt's folder (hearth#1028). Only a folder on
                 // this computer: an ssh session's remote one is no use.
@@ -1646,7 +1717,7 @@ fn actor_loop(
             Some(t) => match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
                 Ok(c) => c,
                 Err(RecvTimeoutError::Timeout) => {
-                    // PowerShell never showed taking the line: the keys go.
+                    // No end of the echo to wait for: the keys go.
                     let mut h = shared.hold.lock();
                     if h.until.is_none_or(|u| u > Instant::now()) {
                         continue;
@@ -1663,6 +1734,7 @@ fn actor_loop(
         };
         let state = *shared.state.lock();
         match cmd {
+            Cmd::HoldChanged => {}
             Cmd::Write(bytes) => {
                 if state != State::Running {
                     continue;
@@ -3082,6 +3154,14 @@ mod windows_tests {
     /// program that reads keys itself (cmd, Read-Host) still gets them all.
     #[test]
     fn powershell_hands_typeahead_to_the_bar() {
+        for exe in test_shells() {
+            powershell_typeahead(&exe);
+        }
+    }
+
+    /// pwsh 7 ($RSZ_TEST_PWSH or PATH), when there is one, and Windows
+    /// PowerShell 5.1.
+    fn test_shells() -> Vec<String> {
         let given = std::env::var("RSZ_TEST_PWSH")
             .ok()
             .filter(|s| !s.is_empty());
@@ -3096,9 +3176,7 @@ mod windows_tests {
             eprintln!("skipped pwsh 7: none on PATH and RSZ_TEST_PWSH unset");
         }
         shells.push("powershell.exe".into());
-        for exe in shells {
-            powershell_typeahead(&exe);
-        }
+        shells
     }
 
     fn powershell_typeahead(exe: &str) {
@@ -3196,6 +3274,179 @@ mod windows_tests {
         eprintln!("{exe}: cmd and Read-Host got every key");
         pane.close();
         pane.join();
+    }
+
+    /// Stops every thread of a process, as a busy computer does, until
+    /// dropped.
+    struct Frozen(windows_sys::Win32::Foundation::HANDLE);
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process: windows_sys::Win32::Foundation::HANDLE) -> i32;
+        fn NtResumeProcess(process: windows_sys::Win32::Foundation::HANDLE) -> i32;
+    }
+
+    impl Frozen {
+        fn new(pid: u32) -> Frozen {
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+            // SAFETY: the handle is checked, and closed on drop.
+            unsafe {
+                let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+                assert!(!h.is_null(), "open the shell's process");
+                assert_eq!(NtSuspendProcess(h), 0, "freeze the shell");
+                Frozen(h)
+            }
+        }
+    }
+
+    impl Drop for Frozen {
+        fn drop(&mut self) {
+            // SAFETY: the handle new opened.
+            unsafe {
+                NtResumeProcess(self.0);
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// Keys typed straight after a bar line reach the program it starts
+    /// when PowerShell is slow to take the line (horton#1934): here it is
+    /// frozen for two seconds. Let go too early, the keys are read with the
+    /// line and PowerShell keeps them: cmd waits at its own prompt for good.
+    #[test]
+    fn keys_after_a_line_wait_for_a_slow_powershell() {
+        for exe in test_shells() {
+            slow_powershell(&exe);
+        }
+    }
+
+    fn slow_powershell(exe: &str) {
+        let seen = Arc::new(Mutex::new(Vec::<ShellStatus>::new()));
+        let typed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (s, t) = (seen.clone(), typed.clone());
+        let sink: Sink = Arc::new(move |o| match o {
+            Out::Shell(st) => s.lock().push(st),
+            Out::Typeahead(text) => t.lock().push(text),
+            _ => {}
+        });
+        let boot = shell::bootstrap(&[exe.to_string(), "-NoLogo".into()]).unwrap();
+        let cfg = PaneConfig {
+            cols: 100,
+            rows: 30,
+            command: Some(boot.argv),
+            ..Default::default()
+        };
+        let pane = Pane::spawn(cfg, sink).unwrap();
+        wait_until("the first prompt", || {
+            seen.lock().iter().any(|s| s.integrated)
+        });
+        wait_until("idle", || !pane.is_busy());
+        let n = seen.lock().last().unwrap().prompts;
+        let frozen = Frozen::new(pane.pid.unwrap());
+        assert_eq!(pane.submit("cmd.exe /d"), Submit::Sent);
+        pane.write(b"echo got-cmd\r".to_vec());
+        std::thread::sleep(Duration::from_secs(2));
+        pane.write(b"exit\r".to_vec());
+        drop(frozen);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !seen.lock().iter().any(|s| s.prompts > n && !s.program) {
+            assert!(
+                Instant::now() < deadline,
+                "{exe}: never saw the prompt after cmd\n{}",
+                pane.screen_text()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // ConPTY may pass the prompt's mark on before it paints the text.
+        for want in [">echo got-cmd", ">exit"] {
+            wait_until(&format!("{exe}: cmd read {want}"), || {
+                lines_of(&pane.screen_text())
+                    .iter()
+                    .any(|l| l.ends_with(want))
+            });
+        }
+        assert!(typed.lock().is_empty(), "{exe}: {:?}", typed.lock());
+        // The keys also go when the echo is not the line as typed (a key
+        // handler of the person's own), and when PowerShell does not take
+        // the line because it is unfinished: they are the rest of it.
+        let handler =
+            "Set-PSReadLineKeyHandler z { [Microsoft.PowerShell.PSConsoleReadLine]::Insert('y') }";
+        for (line, keys) in [
+            (handler, None),
+            ("cmd.exe /d #z", Some("echo odd-echo\rexit\r")),
+            ("echo (1234+", Some("4321)\r")),
+        ] {
+            wait_until("idle", || !pane.is_busy());
+            let n = seen.lock().last().unwrap().prompts;
+            let sent = Instant::now();
+            assert_eq!(pane.submit(line), Submit::Sent);
+            if let Some(k) = keys {
+                pane.write(k.as_bytes().to_vec());
+            }
+            wait_until(&format!("{exe}: the prompt after {line}"), || {
+                seen.lock().iter().any(|s| s.prompts > n && !s.program)
+            });
+            assert!(sent.elapsed() < HOLD_SILENT / 2, "{exe}: held too long");
+        }
+        for want in ["#y", ">echo odd-echo", "5555"] {
+            wait_until(&format!("{exe}: {want} on screen"), || {
+                lines_of(&pane.screen_text())
+                    .iter()
+                    .any(|l| l.contains(want))
+            });
+        }
+        pane.close();
+        pane.join();
+    }
+
+    /// The echo as a busy PowerShell 5.1 sent it (horton#1934), a frame a
+    /// key: however slow, the keys wait for its end. Output that is not the
+    /// echo ends the wait soon, also when it never stops.
+    #[test]
+    fn a_hold_lasts_as_long_as_the_echo_is_coming() {
+        let frames = [
+            "@[?25l",
+            "@[93mc",
+            "@[m",
+            "@[?25h",
+            "@[93m%cm",
+            "@[m",
+            "@[93m@[4;2Hcmd.",
+            "@[m@[93m@[4;2Hcmd.exe@[?25h",
+            "@[93m@[4;2Hcmd.exe ",
+            "@[?25l@[93m@[4;2Hcmd.exe @[37m/",
+            "@[93m@[4;2Hcmd.exe @[37m/d",
+        ];
+        let mut echo = EchoFilter::default();
+        let mut now = Instant::now();
+        let start = |now| Hold {
+            until: Some(now + HOLD_SILENT),
+            ..Default::default()
+        };
+        let mut h = start(now);
+        echo.arm("cmd.exe /d");
+        for f in frames {
+            now += HOLD_SILENT / 2;
+            let f = f.replace('@', "\x1b").replace('%', "\x08");
+            echo.feed(f.as_bytes(), &mut Vec::new());
+            assert!(echo.armed(), "not done: {f:?}");
+            h.output(&echo, now);
+            assert!(h.until.unwrap() > now, "still held: {f:?}");
+        }
+        echo.feed(b"\r\n", &mut Vec::new());
+        assert!(!echo.armed(), "the end of the line");
+
+        let mut h = start(now);
+        echo.arm("cmd.exe /d");
+        echo.feed(b"Reply from", &mut Vec::new());
+        assert!(h.output(&echo, now), "sooner: the actor is told");
+        assert_eq!(h.until, Some(now + HOLD_QUIET));
+        for _ in 0..100 {
+            now += HOLD_QUIET / 2;
+            echo.feed(b"c", &mut Vec::new());
+            h.output(&echo, now);
+        }
+        assert!(h.until.unwrap() < now, "ended, with output still coming");
     }
 
     /// The pane a person opens (the default PowerShell, hooked by spawn):
