@@ -1116,6 +1116,34 @@ mod tests {
         assert_eq!(late.load(Ordering::SeqCst), 1);
     }
 
+    /// horton#1929: looks that find solid black over the painter end where
+    /// any failure does, at the hook the host hands painting back from
+    /// (host::painter_failed logs its reason), with no pane left waiting.
+    #[test]
+    fn a_covered_painter_tells_the_app_why() {
+        use crate::shown::{Look, MISSING_LOOKS, Watch};
+        let g = headless();
+        let seen = pane(&g, 1);
+        drawing(&g);
+        g.frame(1, &frame(7)).unwrap();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = Arc::clone(&told);
+        assert!(!g.on_failed(Box::new(move |why| t.lock().push(why))));
+        let mut watch = Watch::new(true);
+        for _ in 0..MISSING_LOOKS {
+            assert!(told.lock().is_empty());
+            // As the render thread does with a look's error.
+            if let Err(why) = watch.looked(std::time::Instant::now(), Look::Covered) {
+                g.sh.fail(why);
+            }
+        }
+        assert_eq!(
+            *told.lock(),
+            vec!["its frames are drawn but not on screen (solid black covers them)".to_string()]
+        );
+        assert_eq!(*seen.lock(), vec![7]);
+    }
+
     #[test]
     fn closing_a_healthy_painter_reports_its_frames() {
         // Native painting turned off (app gpu_stop): a painter that never

@@ -64,8 +64,11 @@ back to the page by itself, as for any failure, and logs
 - the window can be seen and a pane is placed, but no frame has reached the
   screen in 12 s;
 - on Windows only, three looks at the window find it bare where the painter
-  drew. Something else there (a dialog over the page) does not count. macOS would need the screen recording permission for
-  that, so there only the first two are watched.
+  drew, or (since 0.2.3) solid black over it, as an opaque canvas of the
+  page's own would be. Something else there (a dialog over the page, another
+  web view) does not count. The looks end once one finds the painter's text,
+  so a cover that comes later is not noticed. macOS would need the screen
+  recording permission for that, so there only the first two are watched.
 
 `Painters::new(policy).with_checks(|| !forced_by_hand())` turns this off for
 a window whose user forced native painting. Suzuri does so for
