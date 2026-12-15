@@ -18,12 +18,13 @@
 //!   its own window back: Windows). Once frames are presented, the painter
 //!   compares what it drew with what the window shows ([`compare`]).
 //!   [`MISSING_LOOKS`] looks that find the bare window in place of its
-//!   pixels, with none that found them, fail it. Only the bare window
+//!   pixels, or solid black over them (an opaque canvas of the page's,
+//!   horton#1929), with none that found them, fail it. Nothing else
 //!   counts: a dialog dimming the page, or another web view over a hidden
 //!   one, hides the painter's pixels on a healthy computer too. A look that
-//!   cannot tell (that, or nothing of the painter's differs from what is
-//!   under it, the window is minimized, the read-back failed) tries
-//!   again later; after [`MAX_LOOKS`] it stops looking.
+//!   cannot tell (that, or the terminal has no text yet to tell its dark
+//!   ground from a black cover, the window is minimized, the read-back
+//!   failed) tries again later; after [`MAX_LOOKS`] it stops looking.
 //!
 //! Either failure goes the usual way: the window hands painting back to the
 //! page (host's `gpu-failed`). With checks off ([`Watch::new`]), as when
@@ -47,7 +48,8 @@ pub(crate) const LOOK_AGAIN: Duration = Duration::from_millis(1500);
 /// Looks that could not tell before the painter stops looking.
 pub(crate) const MAX_LOOKS: u32 = 12;
 
-/// Looks that found the painter's pixels missing before it fails.
+/// Looks that found the painter's pixels missing, or covered, before it
+/// fails.
 pub(crate) const MISSING_LOOKS: u32 = 3;
 
 /// What one look at the window found.
@@ -59,6 +61,9 @@ pub(crate) enum Look {
     /// It shows the bare window under the painter instead (the share of
     /// the painter's own pixels it does show, 0 to 1).
     Missing(f32),
+    /// It shows solid black where the painter drew something brighter, and
+    /// that black is not the bare window's.
+    Covered,
     /// It cannot tell.
     Unknown,
 }
@@ -174,18 +179,23 @@ impl Watch {
     pub(crate) fn looked(&mut self, now: Instant, look: Look) -> Result<(), String> {
         self.looks += 1;
         self.next_look = Some(now + LOOK_AGAIN);
-        match look {
-            Look::Shown => self.proven = true,
-            Look::Unknown => {}
-            Look::Missing(share) => {
-                self.missing += 1;
-                if self.checks && self.missing >= MISSING_LOOKS {
-                    return Err(format!(
-                        "its frames are drawn but not on screen (the window shows {:.0}% of them)",
-                        share * 100.0
-                    ));
-                }
+        let why = match look {
+            Look::Shown => {
+                self.proven = true;
+                return Ok(());
             }
+            Look::Unknown => return Ok(()),
+            Look::Missing(share) => format!(
+                "its frames are drawn but not on screen (the window shows {:.0}% of them)",
+                share * 100.0
+            ),
+            Look::Covered => {
+                "its frames are drawn but not on screen (solid black covers them)".to_string()
+            }
+        };
+        self.missing += 1;
+        if self.checks && self.missing >= MISSING_LOOKS {
+            return Err(why);
         }
         Ok(())
     }
@@ -246,18 +256,66 @@ const MISSING_AT: f32 = 0.15;
 /// And the share of them that must show the bare window for Missing.
 #[cfg_attr(not(all(painter, windows)), allow(dead_code))]
 const BARE_AT: f32 = 0.85;
+/// Pixels of the painter's that stand out from a flat sheet (its text, from
+/// its ground), at least, to tell its frames from a sheet over them. Low: a
+/// short prompt has few.
+#[cfg_attr(not(all(painter, windows)), allow(dead_code))]
+const INK: usize = 40;
+const BLACK: [i32; 3] = [0, 0, 0];
+/// Channels this close to black are a black cover's. Tight: a terminal's own
+/// dark ground, or its text under a dialog's scrim, is not black.
+#[cfg_attr(not(all(painter, windows)), allow(dead_code))]
+const SOLID: i32 = 4;
 
 #[cfg_attr(not(all(painter, windows)), allow(dead_code))]
 fn near(a: [i32; 3], b: [i32; 3], by: i32) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() <= by)
 }
 
+/// The commonest colour of `px`, to about 16 levels a channel: the ground,
+/// or the sheet, that most of it is.
+#[cfg_attr(not(all(painter, windows)), allow(dead_code))]
+fn ground(px: &[[i32; 3]]) -> [i32; 3] {
+    let mut bins = vec![(0usize, [0usize; 3]); 16 * 16 * 16];
+    for p in px {
+        let bin = &mut bins[p.iter().fold(0, |i, c| i * 16 + (*c as usize >> 4))];
+        bin.0 += 1;
+        for (sum, c) in bin.1.iter_mut().zip(p) {
+            *sum += *c as usize;
+        }
+    }
+    let (n, sum) = bins.into_iter().max_by_key(|b| b.0).unwrap_or_default();
+    sum.map(|c| (c / n.max(1)) as i32)
+}
+
+/// Whether the window shows anything but black, anywhere: a read-back that
+/// is black all over (a locked session) says nothing about a cover.
+#[cfg_attr(not(all(painter, windows)), allow(dead_code))]
+fn lit(shown: &Image, step: u32) -> bool {
+    (0..shown.h)
+        .step_by(step as usize)
+        .flat_map(|y| (0..shown.w).step_by(step as usize).map(move |x| (x, y)))
+        .filter_map(|(x, y)| shown.rgb(x, y))
+        .filter(|s| !near(*s, BLACK, SOLID))
+        .nth(INK - 1)
+        .is_some()
+}
+
 /// Compare what the painter drew (`drawn`, the surface) with what the
 /// window shows there (`shown`) and what it shows without the painter
-/// (`under`), both window read-backs with the surface's (0, 0) at `at`.
-/// Only the painter's pixels that differ from what is under it tell, in
-/// `areas` (the placed panes' fills, surface pixels), sampled every `step`
-/// pixels.
+/// (`under`), both window read-backs with the surface's (0, 0) at `at`,
+/// in `areas` (the placed panes' fills, surface pixels), sampled every
+/// `step` pixels.
+///
+/// - **Shown:** the pixels that differ from what is under the painter are
+///   there, and so is what stands out from the window's commonest colour
+///   there: a sheet near the terminal's ground matches the ground, never
+///   the text. With nothing standing out, only a ground far from black
+///   proves anything.
+/// - **Missing:** the bare window is there instead.
+/// - **Covered:** black is there instead, with nothing of anyone else's on
+///   it (another web view has text of its own; a dialog's dimming leaves
+///   some of the painter's).
 #[cfg_attr(not(all(painter, windows)), allow(dead_code))]
 pub(crate) fn compare(
     drawn: Image,
@@ -268,37 +326,69 @@ pub(crate) fn compare(
     step: u32,
 ) -> Look {
     let step = step.max(1);
+    // What the painter drew, and what the window shows there.
+    let (mut drew, mut shows) = (Vec::new(), Vec::new());
     let (mut telling, mut seen, mut bare) = (0usize, 0usize, 0usize);
     for &(x0, y0, w, h) in areas {
-        let mut y = y0;
-        while y < y0 + h {
-            let mut x = x0;
-            while x < x0 + w {
+        for y in (y0..y0 + h).step_by(step as usize) {
+            for x in (x0..x0 + w).step_by(step as usize) {
                 let (sx, sy) = (x as i32 + at.0, y as i32 + at.1);
-                if sx >= 0 && sy >= 0 {
-                    let (sx, sy) = (sx as u32, sy as u32);
-                    if let (Some(d), Some(s), Some(u)) =
-                        (drawn.rgb(x, y), shown.rgb(sx, sy), under.rgb(sx, sy))
-                        && !near(d, u, DIFFER)
-                    {
-                        telling += 1;
-                        seen += usize::from(near(d, s, MATCH));
-                        bare += usize::from(near(u, s, MATCH));
-                    }
+                if sx < 0 || sy < 0 {
+                    continue;
                 }
-                x += step;
+                let (sx, sy) = (sx as u32, sy as u32);
+                let (Some(d), Some(s), Some(u)) =
+                    (drawn.rgb(x, y), shown.rgb(sx, sy), under.rgb(sx, sy))
+                else {
+                    continue;
+                };
+                drew.push(d);
+                shows.push(s);
+                if !near(d, u, DIFFER) {
+                    telling += 1;
+                    seen += usize::from(near(d, s, MATCH));
+                    bare += usize::from(near(u, s, MATCH));
+                }
             }
-            y += step;
         }
     }
-    if telling < TELLING {
-        return Look::Unknown;
+    let of = |n: usize, all: usize| n as f32 / all.max(1) as f32;
+    let pairs = || drew.iter().copied().zip(shows.iter().copied());
+
+    if telling >= TELLING {
+        let share = of(seen, telling);
+        if share >= SHOWN_AT {
+            let sheet = ground(&shows);
+            let (mut ink, mut ink_seen) = (0usize, 0usize);
+            for (d, s) in pairs().filter(|(d, _)| !near(*d, sheet, DIFFER)) {
+                ink += 1;
+                ink_seen += usize::from(near(d, s, MATCH));
+            }
+            let proof = if ink == 0 {
+                !near(sheet, BLACK, DIFFER)
+            } else {
+                ink >= INK && of(ink_seen, ink) >= SHOWN_AT
+            };
+            if proof {
+                return Look::Shown;
+            }
+        } else if share <= MISSING_AT && of(bare, telling) >= BARE_AT {
+            return Look::Missing(share);
+        }
     }
-    let share = seen as f32 / telling as f32;
-    if share >= SHOWN_AT {
-        Look::Shown
-    } else if share <= MISSING_AT && bare as f32 / telling as f32 >= BARE_AT {
-        Look::Missing(share)
+
+    let (mut bright, mut hidden, mut strange) = (0usize, 0usize, 0usize);
+    for (d, s) in pairs() {
+        let black = near(s, BLACK, SOLID);
+        if !near(d, BLACK, DIFFER) {
+            bright += 1;
+            hidden += usize::from(black);
+        }
+        // Not the cover's, nor the painter's own (its padding beside it).
+        strange += usize::from(!black && !near(d, s, MATCH));
+    }
+    if bright >= INK && of(hidden, bright) >= BARE_AT && strange < INK && lit(&shown, step) {
+        Look::Covered
     } else {
         Look::Unknown
     }
@@ -542,5 +632,161 @@ mod tests {
             1,
         );
         assert_eq!(look, Look::Unknown);
+    }
+
+    const LIGHT: [u8; 3] = [240, 240, 240];
+    const PANE: (u32, u32, u32, u32) = (10, 30, 300, 160);
+
+    /// A pane of `bg` with a short prompt: a few thin strokes of text, no
+    /// more ink than `~ % ls` has.
+    fn prompt(bg: [u8; 3], ink: [u8; 3]) -> Vec<u8> {
+        let mut px = img(320, 200, bg, None, false);
+        for glyph in 0..6u32 {
+            for y in 36..48u32 {
+                for x in [0, 1, 6, 7] {
+                    let i = ((y * 320 + 14 + glyph * 9 + x) * 4) as usize;
+                    px[i..i + 3].copy_from_slice(&ink);
+                }
+            }
+        }
+        px
+    }
+
+    /// The window: light (the page's own) around the pane, and in the pane
+    /// what `at` gives for the painter's pixel there.
+    fn window(drawn: &[u8], at: impl Fn(u32, u32, [u8; 3]) -> [u8; 3]) -> Vec<u8> {
+        let mut px = img(320, 200, LIGHT, None, false);
+        let (x0, y0, w, h) = PANE;
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let i = ((y * 320 + x) * 4) as usize;
+                let c = at(x, y, [drawn[i], drawn[i + 1], drawn[i + 2]]);
+                px[i..i + 3].copy_from_slice(&c);
+            }
+        }
+        px
+    }
+
+    /// A look at `shown` over a bare window of `under`, every other pixel
+    /// as on Windows.
+    fn look_at(drawn: &[u8], shown: &[u8], under: [u8; 3]) -> Look {
+        let under = img(320, 200, under, None, false);
+        compare(
+            image(drawn, 320, 200, false),
+            image(shown, 320, 200, false),
+            image(&under, 320, 200, false),
+            (0, 0),
+            &[PANE],
+            2,
+        )
+    }
+
+    /// horton#1929: an opaque black canvas over every pane, on a light
+    /// window. The terminal's ground is near black, so it alone matched.
+    #[test]
+    fn a_solid_black_cover_over_a_near_black_terminal_is_covered() {
+        let drawn = prompt(VOID, TEXT);
+        let shown = window(&drawn, |_, _, _| BLACK);
+        assert_eq!(look_at(&drawn, &shown, LIGHT), Look::Covered);
+        // Over a light terminal too.
+        let drawn = prompt(LIGHT, BLACK);
+        let shown = window(&drawn, |_, _, _| BLACK);
+        assert_eq!(look_at(&drawn, &shown, LIGHT), Look::Covered);
+        // And a cover that leaves the painter's padding to be seen.
+        let drawn = prompt(VOID, TEXT);
+        let shown = window(&drawn, |x, _, d| if x < 14 { d } else { BLACK });
+        assert_eq!(look_at(&drawn, &shown, LIGHT), Look::Covered);
+    }
+
+    #[test]
+    fn a_healthy_terminal_with_a_short_prompt_is_shown() {
+        for (bg, ink) in [(VOID, TEXT), (BLACK, TEXT)] {
+            let drawn = prompt(bg, ink);
+            let shown = window(&drawn, |_, _, d| d);
+            assert_eq!(look_at(&drawn, &shown, LIGHT), Look::Shown);
+        }
+        let drawn = prompt(LIGHT, BLACK);
+        let shown = window(&drawn, |_, _, d| d);
+        assert_eq!(look_at(&drawn, &shown, BLACK), Look::Shown);
+    }
+
+    /// Before the prompt there is only the ground, as good as black: one
+    /// false Shown then would end the looks for good.
+    #[test]
+    fn a_near_black_terminal_with_no_text_yet_cannot_tell() {
+        let drawn = img(320, 200, VOID, None, false);
+        for shown in [window(&drawn, |_, _, _| BLACK), window(&drawn, |_, _, d| d)] {
+            assert_eq!(look_at(&drawn, &shown, LIGHT), Look::Unknown);
+        }
+    }
+
+    /// A sheet of the terminal's own colour over it hides its text: not
+    /// proof, but not black either.
+    #[test]
+    fn a_cover_in_the_terminal_s_own_colour_cannot_tell() {
+        for (bg, ink, under) in [(VOID, TEXT, LIGHT), (LIGHT, BLACK, BLACK)] {
+            let drawn = prompt(bg, ink);
+            let shown = window(&drawn, |_, _, _| bg);
+            assert_eq!(look_at(&drawn, &shown, under), Look::Unknown);
+        }
+    }
+
+    /// A dialog's scrim leaves some of the text's light.
+    #[test]
+    fn a_dialog_dimming_a_dark_terminal_cannot_tell() {
+        let drawn = prompt(VOID, TEXT);
+        for pct in [10, 30, 50, 70] {
+            let dim = |c: u8| (c as u32 * pct / 100) as u8;
+            let shown = window(&drawn, |_, _, d| d.map(dim));
+            assert_eq!(look_at(&drawn, &shown, LIGHT), Look::Unknown, "{pct}%");
+        }
+    }
+
+    /// Another web view, in a black theme, over the panes: a line of its
+    /// own text tells it from a bare cover.
+    #[test]
+    fn a_black_web_view_on_top_cannot_tell() {
+        let drawn = prompt(VOID, TEXT);
+        let shown = window(&drawn, |x, y, _| {
+            if (100..160).contains(&x) && (100..112).contains(&y) && x % 8 < 3 {
+                LIGHT
+            } else {
+                BLACK
+            }
+        });
+        assert_eq!(look_at(&drawn, &shown, LIGHT), Look::Unknown);
+    }
+
+    /// A read-back that is black everywhere says nothing about a cover.
+    #[test]
+    fn a_window_read_back_all_black_is_not_a_cover() {
+        let drawn = prompt(VOID, TEXT);
+        let shown = img(320, 200, BLACK, None, false);
+        assert_eq!(look_at(&drawn, &shown, LIGHT), Look::Unknown);
+    }
+
+    /// The card's whole case: what the window shows, look after look, up to
+    /// the reason the host logs.
+    #[test]
+    fn a_covered_painter_fails_its_check_and_says_why() {
+        let drawn = prompt(VOID, TEXT);
+        let shown = window(&drawn, |_, _, _| BLACK);
+        let t0 = Instant::now();
+        let mut w = Watch::new(true);
+        w.presented(t0);
+        let mut t = t0 + FIRST_LOOK;
+        for _ in 1..MISSING_LOOKS {
+            assert!(w.look_due(t));
+            w.looked(t, look_at(&drawn, &shown, LIGHT)).unwrap();
+            t += LOOK_AGAIN;
+        }
+        assert!(!w.proven());
+        let why = w.looked(t, look_at(&drawn, &shown, LIGHT)).unwrap_err();
+        assert!(why.contains("solid black covers them"), "{why}");
+        // Forced by hand: never fails.
+        let mut w = Watch::new(false);
+        for _ in 0..MAX_LOOKS {
+            assert!(w.looked(t, Look::Covered).is_ok());
+        }
     }
 }

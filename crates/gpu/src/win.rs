@@ -465,7 +465,7 @@ mod tests {
     use super::*;
     use crate::shown::{Image, Look};
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
+    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH, WHITE_BRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
@@ -496,21 +496,26 @@ mod tests {
         }
     }
 
-    /// A black window off every screen, shown without the focus.
-    fn window() -> HWND {
+    /// A window off every screen, black or white, shown without the focus.
+    fn window(white: bool) -> HWND {
         unsafe {
             let inst = GetModuleHandleW(None).expect("module");
+            let (class, brush) = if white {
+                (w!("rsz_gpu_look_test_white"), WHITE_BRUSH)
+            } else {
+                (w!("rsz_gpu_look_test"), BLACK_BRUSH)
+            };
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(proc_),
                 hInstance: inst.into(),
-                lpszClassName: w!("rsz_gpu_look_test"),
-                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                lpszClassName: class,
+                hbrBackground: HBRUSH(GetStockObject(brush).0),
                 ..Default::default()
             };
             RegisterClassW(&wc);
             let h = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                w!("rsz_gpu_look_test"),
+                class,
                 w!("rsz-gpu look test"),
                 WS_POPUP,
                 -32000 + 4000,
@@ -545,9 +550,14 @@ mod tests {
         Looker(h.0 as isize).look(drawn, &[(20, 20, W - 40, H - 40)])
     }
 
-    /// Present red frames into a DirectComposition visual on window h, as
-    /// the painter does. None when this computer has no Direct3D 12.
-    fn present_red(h: HWND) -> Option<(wgpu::Surface<'static>, wgpu::Device)> {
+    /// Present frames of one colour, `height` high, into a
+    /// DirectComposition visual on window h, as the painter does. None when
+    /// this computer has no Direct3D 12.
+    fn present(
+        h: HWND,
+        color: wgpu::Color,
+        height: u32,
+    ) -> Option<(wgpu::Surface<'static>, wgpu::Device)> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: BACKENDS,
             backend_options: backend_options(),
@@ -571,7 +581,7 @@ mod tests {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format,
                 width: W,
-                height: H,
+                height,
                 present_mode: wgpu::PresentMode::Fifo,
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
                 view_formats: vec![],
@@ -588,7 +598,7 @@ mod tests {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                        load: wgpu::LoadOp::Clear(color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -604,11 +614,11 @@ mod tests {
 
     #[test]
     fn a_stand_in_painter_that_presents_nothing_is_missing_and_one_that_presents_is_shown() {
-        let h = window();
+        let h = window(false);
         // It presents nothing: the window shows its own black.
         let none = look(h, &drawn());
         // It presents its red frames.
-        let presented = present_red(h).map(|kept| (look(h, &drawn()), kept));
+        let presented = present(h, wgpu::Color::RED, H).map(|kept| (look(h, &drawn()), kept));
         unsafe {
             let _ = DestroyWindow(h);
         }
@@ -622,5 +632,35 @@ mod tests {
             return;
         };
         assert_eq!(shown, Look::Shown);
+    }
+
+    /// horton#1929: solid black over a near-black terminal, in a light
+    /// window. The black is a composited layer of its own, as a web view's
+    /// opaque canvas is, over all but the window's last rows.
+    #[test]
+    fn solid_black_over_a_near_black_terminal_is_covered() {
+        let mut px = [12, 12, 16, 255].repeat((W * H) as usize);
+        for y in 30..42 {
+            for x in (30..110).filter(|x| x % 8 < 2) {
+                let i = ((y * W + x) * 4) as usize;
+                px[i..i + 3].copy_from_slice(&[200, 200, 208]);
+            }
+        }
+        let h = window(true);
+        let bare = look(h, &px);
+        let covered = present(h, wgpu::Color::BLACK, H - 20).map(|kept| (look(h, &px), kept));
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+        if bare == Look::Unknown {
+            eprintln!("no window can be read back here (no desktop?): skipping");
+            return;
+        }
+        assert_eq!(bare, Look::Missing(0.0));
+        let Some((covered, _kept)) = covered else {
+            eprintln!("no Direct3D 12 here: skipping the covered half");
+            return;
+        };
+        assert_eq!(covered, Look::Covered);
     }
 }

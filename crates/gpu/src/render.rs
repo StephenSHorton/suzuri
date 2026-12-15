@@ -1143,6 +1143,9 @@ fn look(
             "gpu painter: the window does not show its frames ({:.0}% of them; looked in {ms} ms)",
             share * 100.0
         ),
+        Look::Covered => log::warn!(
+            "gpu painter: solid black covers its frames in the window (looked in {ms} ms)"
+        ),
         Look::Unknown => {
             if crate::tracing() {
                 crate::trace(format_args!("{:.1} look: cannot tell", crate::now_ms()));
