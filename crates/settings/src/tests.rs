@@ -345,7 +345,10 @@ fn paint_is_native_unless_turned_off() {
     assert_eq!(normalize(json!({}))["paint"], "native");
     assert_eq!(normalize(json!({"paint": " Page "}))["paint"], "page");
     assert_eq!(normalize(json!({"paint": "native"}))["paint"], "native");
-    assert_eq!(normalize(json!({"paint": "gpu"}))["paint"], "native");
+    // horton#1927: "gpu" by hand (native, forced) is kept.
+    assert_eq!(normalize(json!({"paint": "gpu"}))["paint"], "gpu");
+    assert_eq!(normalize(json!({"paint": "GPU"}))["paint"], "gpu");
+    assert_eq!(normalize(json!({"paint": "metal"}))["paint"], "native");
     assert_eq!(normalize(json!({"paint": false}))["paint"], "native");
 }
 

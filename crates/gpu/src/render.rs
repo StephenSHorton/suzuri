@@ -7,6 +7,7 @@ use crate::fonts::{self, Fonts, Ink, Text};
 use crate::grid::Grid;
 use crate::grid::{A_BOLD, A_HIDDEN, A_ITALIC, A_SELECTED, A_STRIKE, A_UNDERLINE, DEFAULT_BG};
 use crate::platform::{self, Target};
+use crate::shown::{Image, Look, Watch};
 use crate::{Place, Shared, State, Style};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -1023,6 +1024,134 @@ impl Retry {
     }
 }
 
+/// A pane's fill (CSS pixels) in surface pixels, clipped to the surface;
+/// None when nothing of it is on the surface. As `build` places it.
+fn fill_px(fill: [f32; 4], d: f32, top: f32, size: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    let [fx, fy, fw, fh] = fill;
+    let (x0, y0) = ((fx * d).round().max(0.0), (fy * d + top).round().max(0.0));
+    let x1 = ((fx + fw) * d).round().min(size.0 as f32);
+    let y1 = ((fy + fh) * d + top).round().min(size.1 as f32);
+    (x1 > x0 && y1 > y0).then_some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+/// A frame read back for a look at the window: its buffer, size and row
+/// stride.
+struct ReadBack {
+    buf: wgpu::Buffer,
+    size: (u32, u32),
+    row: u32,
+}
+
+/// Copy the drawable into a buffer (before it is presented).
+fn read_back(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    size: (u32, u32),
+) -> ReadBack {
+    let row = (4 * size.0).div_ceil(256) * 256;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("rsz-gpu look"),
+        size: (row * size.1) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(size.1),
+            },
+        },
+        wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(enc.finish()));
+    ReadBack { buf, size, row }
+}
+
+/// How long the system gets to compose a presented frame before the look.
+const COMPOSE: Duration = Duration::from_millis(80);
+
+/// Look at what the window shows (shown.rs), with frames answered at once
+/// meanwhile (State::holding). Err when the painter has failed.
+#[allow(clippy::too_many_arguments)]
+fn look(
+    sh: &Shared,
+    device: &wgpu::Device,
+    rb: ReadBack,
+    format: wgpu::TextureFormat,
+    looker: &platform::Looker,
+    areas: &[(u32, u32, u32, u32)],
+    watch: &mut Watch,
+) -> Result<(), String> {
+    let bgra = matches!(
+        format,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+    );
+    if !matches!(
+        format,
+        wgpu::TextureFormat::Bgra8Unorm
+            | wgpu::TextureFormat::Bgra8UnormSrgb
+            | wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Rgba8UnormSrgb
+    ) {
+        // Not 8 bits a channel: no look, ever.
+        return watch.looked(Instant::now(), Look::Unknown).map(|_| ());
+    }
+    sh.st.lock().holding = true;
+    let t0 = Instant::now();
+    let slice = rb.buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let mapped = device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(2)),
+        })
+        .is_ok();
+    std::thread::sleep(COMPOSE.saturating_sub(t0.elapsed()));
+    let found = if mapped {
+        let data = slice.get_mapped_range();
+        let drawn = Image {
+            px: &data,
+            w: rb.size.0,
+            h: rb.size.1,
+            stride: rb.row as usize,
+            bgra,
+        };
+        looker.look(drawn, areas)
+    } else {
+        Look::Unknown
+    };
+    {
+        let mut st = sh.st.lock();
+        st.holding = false;
+        // Whatever came meanwhile was answered, not drawn: draw it now.
+        st.dirty = true;
+    }
+    let ms = t0.elapsed().as_millis();
+    match found {
+        Look::Shown => log::info!("gpu painter: its frames are on screen (looked in {ms} ms)"),
+        Look::Missing(share) => log::warn!(
+            "gpu painter: the window does not show its frames ({:.0}% of them; looked in {ms} ms)",
+            share * 100.0
+        ),
+        Look::Unknown => {
+            if crate::tracing() {
+                crate::trace(format_args!("{:.1} look: cannot tell", crate::now_ms()));
+            }
+        }
+    }
+    watch.looked(Instant::now(), found)
+}
+
 /// The surface size to configure for a view of `want` device pixels: no
 /// side past the device's limit (a wider window draws its left part).
 fn surface_size(want: (u32, u32), max_dim: u32) -> (u32, u32) {
@@ -1045,6 +1174,7 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
         backend_options: platform::backend_options(),
         ..Default::default()
     });
+    let looker = target.looker();
     let target = target.surface_target();
     let surface = unsafe { instance.create_surface_unsafe(target) }.map_err(|e| e.to_string())?;
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -1053,6 +1183,11 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
         force_fallback_adapter: false,
     }))
     .map_err(|e| e.to_string())?;
+    // horton#1927: which chip, in the log, so a report says it.
+    let chip = adapter.get_info();
+    let chip = format!("{} ({:?}, {:?})", chip.name, chip.device_type, chip.backend);
+    log::info!("gpu painter: drawing with {chip}");
+    *sh.adapter.lock() = chip;
     // The adapter's own limits, not wgpu's portable defaults: a window
     // wider than 8192 device pixels is common on a big display, and Apple
     // GPUs take 16384.
@@ -1084,6 +1219,8 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
         .find(|f| !f.is_srgb())
         .or(caps.formats.first().copied())
         .ok_or("the surface offers no formats")?;
+    // The look at the window (shown.rs) reads back the frame it drew.
+    let copy_src = platform::LOOKS && caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
     // The bundled face must load; the faces themselves are made on the
     // render thread (CoreText's and Direct2D's may not cross threads).
     ab_glyph::FontVec::try_from_vec(font.clone()).map_err(|e| format!("font: {e}"))?;
@@ -1107,6 +1244,7 @@ pub(crate) fn spawn(sh: Arc<Shared>, target: Target, font: Vec<u8>) -> Result<()
                     &font,
                     &errors,
                     &mut inflight,
+                    (looker, copy_src),
                 )
             }));
             // The surface went with run: the painter's view may go now.
@@ -1366,8 +1504,15 @@ fn run(
     gohu: &[u8],
     errors: &Errors,
     inflight: &mut Vec<crate::Report>,
+    (looker, copy_src): (platform::Looker, bool),
 ) -> Result<(), String> {
     let mut pipe = Pipe::new(&device, format);
+    // horton#1927: whether its frames reach the screen (shown.rs).
+    let mut watch = Watch::new(sh.st.lock().checks);
+    // Debug builds: RSZ_GPU_MUTE=1 draws every frame and presents none, a
+    // stand-in for a painter whose frames never reach the screen, to watch
+    // the window fall back to the page by itself.
+    let mute = cfg!(debug_assertions) && std::env::var_os("RSZ_GPU_MUTE").is_some_and(|v| v == "1");
 
     check(errors)?;
     let max_dim = device.limits().max_texture_dimension_2d;
@@ -1376,14 +1521,35 @@ fn run(
     let mut snaps = Snaps::default();
     let mut glyphs: Option<Glyphs> = None;
     let mut insts: Vec<Inst> = Vec::new();
+    let mut areas: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
     loop {
         // Wait for something to draw. The size read here is the one this
         // frame configures, builds and clips with.
         let (want, top) = {
             let mut st = sh.st.lock();
-            while !(st.closed || st.failed.is_some() || st.dirty && st.drawing()) {
-                sh.wake.wait(&mut st);
+            loop {
+                // The wait for a first frame runs only while there is
+                // something to show (shown.rs); wake when it falls due.
+                let now = Instant::now();
+                watch.set_checks(st.checks);
+                watch.wants(now, st.showing())?;
+                // A look due with nothing new to draw: draw again for it.
+                let look_at = watch
+                    .next_look()
+                    .filter(|_| copy_src && st.showing() && st.drawing());
+                if look_at.is_some_and(|t| now >= t) {
+                    st.dirty = true;
+                }
+                if st.closed || st.failed.is_some() || st.dirty && st.drawing() {
+                    break;
+                }
+                match [watch.due(now), look_at].into_iter().flatten().min() {
+                    Some(t) => {
+                        sh.wake.wait_until(&mut st, t);
+                    }
+                    None => sh.wake.wait(&mut st),
+                }
             }
             if st.closed || st.failed.is_some() {
                 return Ok(());
@@ -1401,7 +1567,11 @@ fn run(
             surface.configure(
                 &device,
                 &wgpu::SurfaceConfiguration {
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    usage: if copy_src {
+                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+                    } else {
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                    },
                     format,
                     width: size.0,
                     height: size.1,
@@ -1471,6 +1641,16 @@ fn run(
             let Some(style) = st.style.clone() else {
                 continue;
             };
+            // The placed panes' fills in surface pixels, for a look.
+            areas.clear();
+            if copy_src {
+                areas.extend(
+                    st.panes
+                        .values()
+                        .filter_map(|p| p.place)
+                        .filter_map(|pl| fill_px(pl.fill, style.dpr, st.top, size)),
+                );
+            }
             snaps.take(&st);
             // A resize or move since the size and top above draws again
             // with the new ones.
@@ -1492,14 +1672,34 @@ fn run(
         let view = frame.texture.create_view(&Default::default());
         pipe.draw(&device, &queue, &view, size, style.page, g, &insts, &spans);
         let suboptimal = frame.suboptimal;
-        frame.present();
+        // A look at the window with this frame: read it back first.
+        let readback = (copy_src && !mute && !areas.is_empty() && watch.look_due(Instant::now()))
+            .then(|| read_back(&device, &queue, &frame.texture, size));
+        if mute {
+            // RSZ_GPU_MUTE: drawn, never shown.
+            drop(frame);
+        } else {
+            frame.present();
+        }
         check(errors)?;
+        if !mute && let Some(took) = watch.presented(Instant::now()) {
+            log::info!(
+                "gpu painter: first frame on screen after {} ms",
+                took.as_millis()
+            );
+        }
         if suboptimal {
             configured = (0, 0);
         }
         let t3 = Instant::now();
         let frames = inflight.len();
         crate::report(std::mem::take(inflight));
+        if let Some(rb) = readback {
+            look(sh, &device, rb, format, &looker, &areas, &mut watch)?;
+        } else if copy_src && watch.look_due(Instant::now()) {
+            // Nothing placed on the surface to look at: ask again later.
+            watch.looked(Instant::now(), Look::Unknown)?;
+        }
         if crate::tracing() {
             let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
             crate::trace(format_args!(

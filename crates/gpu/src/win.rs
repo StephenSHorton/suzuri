@@ -319,3 +319,308 @@ impl View {
         Some(MainOnly)
     }
 }
+
+// ---- the look at the window (shown.rs) ------------------------------------
+
+/// The painter can read its window back here, to see that its frames reach
+/// the screen (shown.rs).
+pub(crate) const LOOKS: bool = true;
+
+/// The webview's container, to look at what its window shows. Any thread:
+/// the window calls it makes are answered by the window's own thread.
+pub(crate) struct Looker(isize);
+
+impl Target {
+    pub(crate) fn looker(&self) -> Looker {
+        Looker(self.0)
+    }
+}
+
+/// A window read back: BGRA, top row first.
+struct Shot {
+    px: Vec<u8>,
+    w: u32,
+    h: u32,
+}
+
+/// Window `h` (`w` × `hh`) as DWM shows it (`full`: with every visual, the
+/// painter's and the webview's, as PW_RENDERFULLCONTENT draws it) or as its
+/// windows draw themselves without them.
+fn print(h: HWND, w: i32, hh: i32, full: bool) -> Option<Shot> {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetWindowDC, ReleaseDC, SelectObject,
+    };
+    use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+    /// PW_RENDERFULLCONTENT: what DWM composes, DirectComposition included.
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    if w <= 0 || hh <= 0 {
+        return None;
+    }
+    unsafe {
+        let wdc = GetWindowDC(Some(h));
+        if wdc.is_invalid() {
+            return None;
+        }
+        let mdc = CreateCompatibleDC(Some(wdc));
+        let bmp = CreateCompatibleBitmap(wdc, w, hh);
+        let old = SelectObject(mdc, bmp.into());
+        let flags = PRINT_WINDOW_FLAGS(if full { PW_RENDERFULLCONTENT } else { 0 });
+        let ok = PrintWindow(h, mdc, flags).as_bool();
+        SelectObject(mdc, old);
+        let mut px = vec![0u8; w as usize * hh as usize * 4];
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -hh;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB.0;
+        let rows = if ok {
+            GetDIBits(
+                mdc,
+                bmp,
+                0,
+                hh as u32,
+                Some(px.as_mut_ptr().cast()),
+                &mut bi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mdc);
+        ReleaseDC(Some(h), wdc);
+        (rows == hh).then_some(Shot {
+            px,
+            w: w as u32,
+            h: hh as u32,
+        })
+    }
+}
+
+impl Looker {
+    /// What the window shows where the painter drew `drawn` (its surface,
+    /// in `areas`): its pixels, or what is under them (shown.rs, compare).
+    pub(crate) fn look(
+        &self,
+        drawn: crate::shown::Image,
+        areas: &[(u32, u32, u32, u32)],
+    ) -> crate::shown::Look {
+        use crate::shown::{Image, Look, compare};
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GA_ROOT, GetAncestor, GetWindowRect, IsIconic, IsWindowVisible,
+        };
+        let host = HWND(self.0 as *mut _);
+        // Gone, or hidden (with its window, or by itself: a drawer).
+        if !unsafe { IsWindow(Some(host)) }.as_bool() || !unsafe { IsWindowVisible(host) }.as_bool()
+        {
+            return Look::Unknown;
+        }
+        let root = unsafe { GetAncestor(host, GA_ROOT) };
+        if root.is_invalid() || unsafe { IsIconic(root) }.as_bool() {
+            return Look::Unknown;
+        }
+        let mut r = RECT::default();
+        let mut o = POINT::default();
+        if unsafe { GetWindowRect(root, &mut r) }.is_err()
+            || !unsafe { ClientToScreen(host, &mut o) }.as_bool()
+        {
+            return Look::Unknown;
+        }
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let (Some(shown), Some(under)) = (print(root, w, h, true), print(root, w, h, false)) else {
+            return Look::Unknown;
+        };
+        fn img(s: &Shot) -> Image<'_> {
+            Image {
+                px: &s.px,
+                w: s.w,
+                h: s.h,
+                stride: s.w as usize * 4,
+                bgra: true,
+            }
+        }
+        // Every other pixel is plenty, and keeps a big window quick.
+        compare(
+            drawn,
+            img(&shown),
+            img(&under),
+            (o.x - r.left, o.y - r.top),
+            areas,
+            2,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The look at the window on a real one (horton#1927): a stand-in
+    //! painter that presents nothing, and one that presents. The window is
+    //! off every screen and never takes the focus. Where no window can be
+    //! read back (no desktop), the look cannot tell and the test says so.
+    use super::*;
+    use crate::shown::{Image, Look};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
+        PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::core::w;
+
+    const W: u32 = 240;
+    const H: u32 = 160;
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+
+    fn pump(ms: u64) {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// A black window off every screen, shown without the focus.
+    fn window() -> HWND {
+        unsafe {
+            let inst = GetModuleHandleW(None).expect("module");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(proc_),
+                hInstance: inst.into(),
+                lpszClassName: w!("rsz_gpu_look_test"),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let h = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("rsz_gpu_look_test"),
+                w!("rsz-gpu look test"),
+                WS_POPUP,
+                -32000 + 4000,
+                -2000,
+                W as i32,
+                H as i32,
+                None,
+                None,
+                Some(inst.into()),
+                None,
+            )
+            .expect("window");
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            pump(100);
+            h
+        }
+    }
+
+    /// What the painter drew: red all over, with the pane in the middle.
+    fn drawn() -> Vec<u8> {
+        RED.repeat((W * H) as usize)
+    }
+
+    fn look(h: HWND, px: &[u8]) -> Look {
+        let drawn = Image {
+            px,
+            w: W,
+            h: H,
+            stride: W as usize * 4,
+            bgra: false,
+        };
+        Looker(h.0 as isize).look(drawn, &[(20, 20, W - 40, H - 40)])
+    }
+
+    /// Present red frames into a DirectComposition visual on window h, as
+    /// the painter does. None when this computer has no Direct3D 12.
+    fn present_red(h: HWND) -> Option<(wgpu::Surface<'static>, wgpu::Device)> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: BACKENDS,
+            backend_options: backend_options(),
+            ..Default::default()
+        });
+        let target = Target(h.0 as isize);
+        let surface = unsafe { instance.create_surface_unsafe(target.surface_target()) }.ok()?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .ok()?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps.formats.iter().copied().find(|f| !f.is_srgb())?;
+        surface.configure(
+            &device,
+            &wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width: W,
+                height: H,
+                present_mode: wgpu::PresentMode::Fifo,
+                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                view_formats: vec![],
+                desired_maximum_frame_latency: 1,
+            },
+        );
+        for _ in 0..4 {
+            let f = surface.get_current_texture().ok()?;
+            let view = f.texture.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            queue.submit(Some(enc.finish()));
+            f.present();
+            pump(30);
+        }
+        pump(150);
+        Some((surface, device))
+    }
+
+    #[test]
+    fn a_stand_in_painter_that_presents_nothing_is_missing_and_one_that_presents_is_shown() {
+        let h = window();
+        // It presents nothing: the window shows its own black.
+        let none = look(h, &drawn());
+        // It presents its red frames.
+        let presented = present_red(h).map(|kept| (look(h, &drawn()), kept));
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+        if none == Look::Unknown {
+            eprintln!("no window can be read back here (no desktop?): skipping");
+            return;
+        }
+        assert_eq!(none, Look::Missing(0.0));
+        let Some((shown, _kept)) = presented else {
+            eprintln!("no Direct3D 12 here: skipping the presenting half");
+            return;
+        };
+        assert_eq!(shown, Look::Shown);
+    }
+}
