@@ -7,7 +7,7 @@ program changed it. Only dependency: `serde_json`.
 
 ```toml
 [dependencies]
-rsz-settings = { git = "https://github.com/StephenSHorton/suzuri", tag = "settings-v0.1.0" }
+rsz-settings = { git = "https://github.com/StephenSHorton/suzuri", tag = "settings-v0.1.1" }
 ```
 
 ## One file, shared
