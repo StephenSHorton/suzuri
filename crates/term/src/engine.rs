@@ -372,6 +372,38 @@ mod tests {
                 }
 
                 #[test]
+                fn reverse_video_distinguishes_selected_prose_from_plain_text() {
+                    // Codex redraws the same text with SGR 7 during a drag and 27 on clear.
+                    let mut e = fed(20, 2, 0, b"hello");
+                    let mut out = Vec::new();
+                    let mut paint = |seq, bytes: &[u8]| {
+                        e.feed(bytes, &mut Vec::new());
+                        e.snapshot(&mut out, seq, false);
+                        // The first row's first run starts after its eight-byte row header.
+                        let run = &out[frame::HEADER_LEN + 8..];
+                        let fg = u32::from_le_bytes(run[4..8].try_into().unwrap());
+                        let bg = u32::from_le_bytes(run[8..12].try_into().unwrap());
+                        (fg, bg)
+                    };
+                    let plain = paint(1, b"");
+                    let selected = paint(2, b"\r\x1b[7mhello");
+                    assert_ne!(
+                        selected.1,
+                        frame::DEFAULT_BG,
+                        "selected {selected:x?}, plain {plain:x?}"
+                    );
+                    assert_eq!(selected.1, plain.0);
+                    assert_ne!(selected.0, selected.1);
+                    assert_eq!(paint(3, b"\r\x1b[27mhello"), plain);
+
+                    // A legible explicit inverse keeps its own colors. Ordinary
+                    // black backgrounds still let the dark pane show through.
+                    let colored = paint(4, b"\r\x1b[38;2;99;168;248;7mhello");
+                    assert_eq!(colored.1, 0x63a8f8);
+                    assert_eq!(paint(5, b"\r\x1b[0;48;2;0;0;0mhello"), plain);
+                }
+
+                #[test]
                 fn drag_selection_and_its_cells_in_frames() {
                     let mut e = fed(20, 2, 0, b"hello world");
                     e.select_start(0, 0, false, SelectKind::Cell);

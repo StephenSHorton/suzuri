@@ -216,5 +216,8 @@ and its `macOSPrivateApi: true` predates the painter.
   outside host: `crates/gpu/examples/host.rs`.
 - `cargo test -p rsz-gpu --features tauri` runs the painter's tests and the
   host's (pacing, the policy, the shape of the page's messages).
+  On Windows two of them (`cargo test -p rsz-gpu --lib win::`) read real
+  off-screen windows back, so they need a signed-in, unlocked desktop and
+  fail without one; `RSZ_GPU_NO_DESKTOP=1` skips them.
 - `node --test ui/view/test/*.test.mjs` runs the page modules' tests, and
   `types.test.mjs` checks their `.d.ts`.

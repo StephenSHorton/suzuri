@@ -911,9 +911,17 @@ impl Ghostty {
                 } else if palette::low_contrast(unpack(f), unpack(b)) {
                     (f, b) = (pack(c.fg), pack(c.panel));
                 }
-                (fg, bg) = (f, b);
-            }
-            if bg != frame::DEFAULT_BG && palette::bg_shows_through(unpack(bg), &c) {
+                // Apps such as Codex mark selections with reverse video. If the
+                // theme's panel blends into the pane, use true reverse video.
+                // Ambient background transparency must never erase this mark.
+                (fg, bg) = if palette::low_contrast(unpack(b), c.bg)
+                    || palette::bg_shows_through(unpack(b), &c)
+                {
+                    (term_bg, pack(c.fg))
+                } else {
+                    (f, b)
+                };
+            } else if bg != frame::DEFAULT_BG && palette::bg_shows_through(unpack(bg), &c) {
                 bg = frame::DEFAULT_BG;
             }
             let mut attrs = 0u16;

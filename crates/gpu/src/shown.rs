@@ -765,6 +765,46 @@ mod tests {
         assert_eq!(look_at(&drawn, &shown, LIGHT), Look::Unknown);
     }
 
+    /// Windows often reads a new window back black all over the first time
+    /// (horton#1949). That one look neither proves the painter nor fails it,
+    /// over a light window or a black one: the looks after it decide.
+    #[test]
+    fn one_all_black_first_look_decides_nothing() {
+        let black = img(320, 200, BLACK, None, false);
+        for (bg, ink, under, first) in [
+            (VOID, TEXT, LIGHT, Look::Unknown),
+            // Black is what a black window shows bare: one strike.
+            (LIGHT, BLACK, BLACK, Look::Missing(0.0)),
+        ] {
+            let drawn = prompt(bg, ink);
+            let start = || {
+                let t0 = Instant::now();
+                let mut w = Watch::new(true);
+                w.presented(t0);
+                let t = t0 + FIRST_LOOK;
+                let look = look_at(&drawn, &black, under);
+                assert_eq!(look, first);
+                w.looked(t, look).unwrap();
+                assert!(!w.proven());
+                assert!(w.look_due(t + LOOK_AGAIN));
+                (w, t + LOOK_AGAIN)
+            };
+            // Healthy: the next look proves it.
+            let (mut w, t) = start();
+            let healthy = window(&drawn, |_, _, d| d);
+            w.looked(t, look_at(&drawn, &healthy, under)).unwrap();
+            assert!(w.proven());
+            // Covered: it still fails, within the looks it has.
+            let (mut w, mut t) = start();
+            let covered = window(&drawn, |_, _, _| BLACK);
+            let failed = (0..MISSING_LOOKS).any(|_| {
+                t += LOOK_AGAIN;
+                w.looked(t, look_at(&drawn, &covered, under)).is_err()
+            });
+            assert!(failed);
+        }
+    }
+
     /// The card's whole case: what the window shows, look after look, up to
     /// the reason the host logs.
     #[test]
