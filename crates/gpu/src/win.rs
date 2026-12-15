@@ -460,8 +460,12 @@ impl Looker {
 mod tests {
     //! The look at the window on a real one (horton#1927): a stand-in
     //! painter that presents nothing, and one that presents. The window is
-    //! off every screen and never takes the focus. Where no window can be
-    //! read back (no desktop), the look cannot tell and the test says so.
+    //! off every screen and never takes the focus.
+    //!
+    //! They need a signed-in, unlocked desktop, and fail where the window
+    //! cannot be read back: a skip there once passed for a pass
+    //! (horton#1939). Where there is no desktop, set [`NO_DESKTOP`] to skip
+    //! them.
     use super::*;
     use crate::shown::{Image, Look};
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -477,6 +481,20 @@ mod tests {
     const W: u32 = 240;
     const H: u32 = 160;
     const RED: [u8; 4] = [255, 0, 0, 255];
+
+    /// Set (to anything) where there is no desktop to show a window on.
+    const NO_DESKTOP: &str = "RSZ_GPU_NO_DESKTOP";
+
+    fn no_desktop() -> bool {
+        let set = std::env::var_os(NO_DESKTOP).is_some();
+        if set {
+            eprintln!("{NO_DESKTOP} is set: skipping");
+        }
+        set
+    }
+
+    /// How long a look may go on finding nothing it can tell from.
+    const TELL_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
     unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         unsafe { DefWindowProcW(h, m, w, l) }
@@ -539,7 +557,43 @@ mod tests {
         RED.repeat((W * H) as usize)
     }
 
-    fn look(h: HWND, px: &[u8]) -> Look {
+    /// What a look at window h finds, looking again while it cannot tell, as
+    /// the painter does: the first read-back of a new window is often black
+    /// all over (24 of 24 on one PC, horton#1949). Panics when no look can
+    /// tell. `what` names the look in the output.
+    fn look(what: &str, h: HWND, px: &[u8]) -> Look {
+        let t0 = std::time::Instant::now();
+        let mut looks = 0;
+        loop {
+            let found = look_once(h, px);
+            looks += 1;
+            if found != Look::Unknown {
+                eprintln!("{what}: {found:?} at look {looks}");
+                return found;
+            }
+            if t0.elapsed() >= TELL_WITHIN {
+                break;
+            }
+            pump(100);
+        }
+        // What the last read-backs held, to tell a failed one from a black one.
+        let held = |full| match print(h, W as i32, H as i32, full) {
+            None => "failed".to_string(),
+            Some(s) => {
+                let lit = s.px.chunks(4).filter(|p| p[..3] != [0, 0, 0]).count();
+                format!("{lit} of {} pixels not black", W * H)
+            }
+        };
+        panic!(
+            "{what}: the window could not be read back in {looks} looks \
+             (as composed: {}; without its visuals: {}). Is the session locked? \
+             With no desktop at all, set {NO_DESKTOP}=1 to skip.",
+            held(true),
+            held(false)
+        );
+    }
+
+    fn look_once(h: HWND, px: &[u8]) -> Look {
         let drawn = Image {
             px,
             w: W,
@@ -552,7 +606,7 @@ mod tests {
 
     /// Present frames of one colour, `height` high, into a
     /// DirectComposition visual on window h, as the painter does. None when
-    /// this computer has no Direct3D 12.
+    /// this computer has no Direct3D 12; anything else that fails, panics.
     fn present(
         h: HWND,
         color: wgpu::Color,
@@ -564,7 +618,8 @@ mod tests {
             ..Default::default()
         });
         let target = Target(h.0 as isize);
-        let surface = unsafe { instance.create_surface_unsafe(target.surface_target()) }.ok()?;
+        let surface =
+            unsafe { instance.create_surface_unsafe(target.surface_target()) }.expect("surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: Some(&surface),
@@ -572,9 +627,14 @@ mod tests {
         }))
         .ok()?;
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+            pollster::block_on(adapter.request_device(&Default::default())).expect("device");
         let caps = surface.get_capabilities(&adapter);
-        let format = caps.formats.iter().copied().find(|f| !f.is_srgb())?;
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .expect("format");
         surface.configure(
             &device,
             &wgpu::SurfaceConfiguration {
@@ -589,7 +649,7 @@ mod tests {
             },
         );
         for _ in 0..4 {
-            let f = surface.get_current_texture().ok()?;
+            let f = surface.get_current_texture().expect("frame");
             let view = f.texture.create_view(&Default::default());
             let mut enc = device.create_command_encoder(&Default::default());
             enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -614,17 +674,17 @@ mod tests {
 
     #[test]
     fn a_stand_in_painter_that_presents_nothing_is_missing_and_one_that_presents_is_shown() {
+        if no_desktop() {
+            return;
+        }
         let h = window(false);
         // It presents nothing: the window shows its own black.
-        let none = look(h, &drawn());
+        let none = look("presents nothing", h, &drawn());
         // It presents its red frames.
-        let presented = present(h, wgpu::Color::RED, H).map(|kept| (look(h, &drawn()), kept));
+        let presented =
+            present(h, wgpu::Color::RED, H).map(|kept| (look("presents", h, &drawn()), kept));
         unsafe {
             let _ = DestroyWindow(h);
-        }
-        if none == Look::Unknown {
-            eprintln!("no window can be read back here (no desktop?): skipping");
-            return;
         }
         assert_eq!(none, Look::Missing(0.0));
         let Some((shown, _kept)) = presented else {
@@ -639,6 +699,9 @@ mod tests {
     /// opaque canvas is, over all but the window's last rows.
     #[test]
     fn solid_black_over_a_near_black_terminal_is_covered() {
+        if no_desktop() {
+            return;
+        }
         let mut px = [12, 12, 16, 255].repeat((W * H) as usize);
         for y in 30..42 {
             for x in (30..110).filter(|x| x % 8 < 2) {
@@ -647,14 +710,11 @@ mod tests {
             }
         }
         let h = window(true);
-        let bare = look(h, &px);
-        let covered = present(h, wgpu::Color::BLACK, H - 20).map(|kept| (look(h, &px), kept));
+        let bare = look("bare", h, &px);
+        let covered =
+            present(h, wgpu::Color::BLACK, H - 20).map(|kept| (look("covered", h, &px), kept));
         unsafe {
             let _ = DestroyWindow(h);
-        }
-        if bare == Look::Unknown {
-            eprintln!("no window can be read back here (no desktop?): skipping");
-            return;
         }
         assert_eq!(bare, Look::Missing(0.0));
         let Some((covered, _kept)) = covered else {
