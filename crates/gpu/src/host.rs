@@ -45,6 +45,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(painter)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{State, Webview};
@@ -212,6 +214,12 @@ pub struct Painters {
     /// (gpu_released).
     #[cfg(painter)]
     failed: Mutex<HashMap<String, native::Painter>>,
+    /// In-flight starts, by webview label: each start gets an id so
+    /// `closed` can cancel it before it inserts a stale painter.
+    #[cfg(painter)]
+    starting: Mutex<HashMap<String, u64>>,
+    #[cfg(painter)]
+    next_start_id: AtomicU64,
     slots: Mutex<HashMap<u32, Arc<Slot>>>,
     /// See [`Painters::with_checks`]; None: always on.
     #[cfg_attr(not(painter), allow(dead_code))]
@@ -554,8 +562,15 @@ pub fn closed(app: &tauri::AppHandle, label: &str) -> bool {
     #[cfg(painter)]
     {
         use tauri::Manager;
-        let Some(p) = take(&app.state::<Painters>(), label) else {
-            return false;
+        let painters = app.state::<Painters>();
+        let (p, cancelled_start) = take_and_cancel(
+            &painters.windows,
+            &painters.failed,
+            &painters.starting,
+            label,
+        );
+        let Some(p) = p else {
+            return cancelled_start;
         };
         log::debug!("gpu painter in {label} closed with its webview");
         let gpu = p.gpu;
@@ -586,6 +601,53 @@ fn take_from<V>(
     let r = running.lock().remove(label);
     let f = failed.lock().remove(label);
     r.or(f)
+}
+
+#[cfg(painter)]
+fn begin_start<V>(
+    running: &Mutex<HashMap<String, V>>,
+    starting: &Mutex<HashMap<String, u64>>,
+    next_id: &AtomicU64,
+    label: &str,
+) -> Option<u64> {
+    let running = running.lock();
+    if running.contains_key(label) {
+        return None;
+    }
+    let id = next_id.fetch_add(1, Ordering::Relaxed) + 1;
+    starting.lock().insert(label.to_string(), id);
+    Some(id)
+}
+
+#[cfg(painter)]
+fn finish_start<V>(
+    running: &Mutex<HashMap<String, V>>,
+    starting: &Mutex<HashMap<String, u64>>,
+    label: &str,
+    id: u64,
+    painter: V,
+) -> Result<(), V> {
+    let mut running = running.lock();
+    let mut starting = starting.lock();
+    if starting.get(label) != Some(&id) {
+        return Err(painter);
+    }
+    starting.remove(label);
+    running.insert(label.to_string(), painter);
+    Ok(())
+}
+
+#[cfg(painter)]
+fn take_and_cancel<V>(
+    running: &Mutex<HashMap<String, V>>,
+    failed: &Mutex<HashMap<String, V>>,
+    starting: &Mutex<HashMap<String, u64>>,
+    label: &str,
+) -> (Option<V>, bool) {
+    let r = running.lock().remove(label);
+    let f = failed.lock().remove(label);
+    let s = starting.lock().remove(label).is_some();
+    (r.or(f), s)
 }
 
 /// Window `label`'s painter out, the page painting again: a failure
@@ -707,6 +769,21 @@ mod native {
         }
     }
 
+    struct StartGuard<'a> {
+        starting: &'a Mutex<HashMap<String, u64>>,
+        label: String,
+        id: u64,
+    }
+
+    impl Drop for StartGuard<'_> {
+        fn drop(&mut self) {
+            let mut starting = self.starting.lock();
+            if starting.get(&self.label) == Some(&self.id) {
+                starting.remove(&self.label);
+            }
+        }
+    }
+
     pub(super) async fn start(
         app: tauri::AppHandle,
         webview: Webview,
@@ -714,9 +791,19 @@ mod native {
         font: String,
     ) -> Result<(), String> {
         let label = webview.label().to_string();
-        if painters.windows.lock().contains_key(&label) {
+        let Some(start_id) = super::begin_start(
+            &painters.windows,
+            &painters.starting,
+            &painters.next_start_id,
+            &label,
+        ) else {
             return Ok(());
-        }
+        };
+        let _guard = StartGuard {
+            starting: &painters.starting,
+            label: label.clone(),
+            id: start_id,
+        };
         let font = self::font(&app, &font)?;
         let (tx, rx) = std::sync::mpsc::channel::<Result<Gpu, String>>();
         let gave_up = Arc::new(Mutex::new(false));
@@ -772,7 +859,19 @@ mod native {
             gpu: gpu.clone(),
             routed: Arc::new(AtomicBool::new(true)),
         };
-        painters.windows.lock().insert(label.clone(), painter);
+        if let Err(stale) = super::finish_start(
+            &painters.windows,
+            &painters.starting,
+            &label,
+            start_id,
+            painter,
+        ) {
+            let gpu = stale.gpu;
+            if app.run_on_main_thread(move || gpu.close()).is_err() {
+                log::debug!("gpu painter in {label}: the app is closing, its view goes with it");
+            }
+            return Err("the webview closed while its painter was starting".into());
+        }
         // The painter stopping for good (a GPU error or lost device, a
         // display that keeps refusing drawables, a panic on its thread)
         // hands painting back to the page. Runs once, on the thread that
@@ -1001,5 +1100,49 @@ mod tests {
         );
         assert!(failed.lock().is_empty());
         assert_eq!(running.lock().get("main"), Some(&"main"));
+    }
+
+    #[cfg(painter)]
+    #[test]
+    fn closing_while_start_is_in_flight_leaves_no_stale_painter_on_reopen() {
+        let running = Arc::new(Mutex::new(HashMap::<String, &'static str>::new()));
+        let failed = Arc::new(Mutex::new(HashMap::<String, &'static str>::new()));
+        let starting = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
+        let next_id = Arc::new(AtomicU64::new(0));
+
+        // 1. First open starts, then blocks in flight.
+        let id1 = begin_start(&running, &starting, &next_id, "drawer-term")
+            .expect("first open should begin start");
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let r1 = Arc::clone(&running);
+        let s1 = Arc::clone(&starting);
+        let t1 = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            hold_rx.recv().unwrap();
+            finish_start(&r1, &s1, "drawer-term", id1, "stale-painter")
+        });
+        started_rx.recv().unwrap();
+
+        // 2. Drawer closes while start #1 is still held open.
+        let (taken, cancelled) = take_and_cancel(&running, &failed, &starting, "drawer-term");
+        assert_eq!(taken, None);
+        assert!(cancelled, "in-flight start should be cancelled on close");
+
+        // 3. Drawer reopens immediately before start #1 finishes: must start a fresh painter.
+        let id2 = begin_start(&running, &starting, &next_id, "drawer-term")
+            .expect("reopen must not return early on a stale painter");
+
+        // 4. Start #1 finally finishes: must be rejected and not inserted.
+        hold_tx.send(()).unwrap();
+        assert_eq!(t1.join().unwrap(), Err("stale-painter"));
+        assert_eq!(running.lock().get("drawer-term"), None);
+
+        // 5. Start #2 finishes: inserts the fresh painter.
+        assert_eq!(
+            finish_start(&running, &starting, "drawer-term", id2, "fresh-painter"),
+            Ok(())
+        );
+        assert_eq!(running.lock().get("drawer-term"), Some(&"fresh-painter"));
     }
 }
