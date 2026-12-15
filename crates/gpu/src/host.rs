@@ -214,10 +214,11 @@ pub struct Painters {
     /// (gpu_released).
     #[cfg(painter)]
     failed: Mutex<HashMap<String, native::Painter>>,
-    /// In-flight starts, by webview label: each start gets an id so
-    /// `closed` can cancel it before it inserts a stale painter.
+    /// The start in flight, by webview label, so `closed` can cancel it
+    /// before it puts in a painter for a webview that is gone. Where it is
+    /// locked with `windows`, `windows` is locked first.
     #[cfg(painter)]
-    starting: Mutex<HashMap<String, u64>>,
+    starting: Mutex<HashMap<String, Starting>>,
     #[cfg(painter)]
     next_start_id: AtomicU64,
     slots: Mutex<HashMap<u32, Arc<Slot>>>,
@@ -363,8 +364,11 @@ pub async fn gpu_start(
     {
         let label = webview.label().to_string();
         let r = native::start(app, webview, painters.inner(), font).await;
-        if let Err(why) = &r {
-            log::warn!("paint: page (fallback: {why}) in {label}");
+        match &r {
+            // No page is left to fall back to.
+            Err(why) if why == CANCELLED => log::debug!("gpu painter in {label}: {why}"),
+            Err(why) => log::warn!("paint: page (fallback: {why}) in {label}"),
+            Ok(()) => {}
         }
         r
     }
@@ -556,8 +560,10 @@ pub fn painter_failed(app: &tauri::AppHandle, label: &str, reason: &str) {
 /// A window's painter closes by itself when the window is destroyed. A
 /// webview that is not a window of its own (a child webview in a window
 /// that stays, such as a drawer) has no such event: the app calls this when
-/// it closes that webview. False when the webview had no painter. Without
-/// a painter in the build it does nothing.
+/// it closes that webview. A start still in flight is cancelled: gpu_start
+/// answers an error and its painter comes out again. False when the webview
+/// had no painter, running or starting. Without a painter in the build it
+/// does nothing.
 pub fn closed(app: &tauri::AppHandle, label: &str) -> bool {
     #[cfg(painter)]
     {
@@ -603,33 +609,69 @@ fn take_from<V>(
     r.or(f)
 }
 
+/// A start in flight.
+#[cfg(painter)]
+struct Starting {
+    id: u64,
+    /// Dropped with this, when the start ends or is cancelled: that wakes
+    /// the starts that wait for it. Nothing is ever sent.
+    waiting: Vec<tauri::async_runtime::Sender<()>>,
+}
+
+/// What a start finds at its label.
+#[cfg(painter)]
+enum Begin {
+    /// A painter runs there already.
+    Running,
+    /// Another start is in flight: wait until this closes, then look again.
+    Wait(tauri::async_runtime::Receiver<()>),
+    /// This is the start, with its id.
+    Go(u64),
+}
+
+/// The error of a start whose webview closed meanwhile.
+#[cfg(painter)]
+const CANCELLED: &str = "the webview closed while its painter was starting";
+
+/// One start at a time per label. Two painters attached to one webview
+/// would each save its background to put back, and the one closed last
+/// could put an opaque background over the other.
 #[cfg(painter)]
 fn begin_start<V>(
     running: &Mutex<HashMap<String, V>>,
-    starting: &Mutex<HashMap<String, u64>>,
+    starting: &Mutex<HashMap<String, Starting>>,
     next_id: &AtomicU64,
     label: &str,
-) -> Option<u64> {
+) -> Begin {
     let running = running.lock();
+    let mut starting = starting.lock();
     if running.contains_key(label) {
-        return None;
+        return Begin::Running;
     }
-    let id = next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    starting.lock().insert(label.to_string(), id);
-    Some(id)
+    if let Some(s) = starting.get_mut(label) {
+        let (tx, rx) = tauri::async_runtime::channel(1);
+        s.waiting.push(tx);
+        return Begin::Wait(rx);
+    }
+    let id = next_id.fetch_add(1, Ordering::Relaxed);
+    let waiting = Vec::new();
+    starting.insert(label.to_string(), Starting { id, waiting });
+    Begin::Go(id)
 }
 
+/// Start `id` has its painter: running now, or given back to be closed when
+/// the start was cancelled.
 #[cfg(painter)]
 fn finish_start<V>(
     running: &Mutex<HashMap<String, V>>,
-    starting: &Mutex<HashMap<String, u64>>,
+    starting: &Mutex<HashMap<String, Starting>>,
     label: &str,
     id: u64,
     painter: V,
 ) -> Result<(), V> {
     let mut running = running.lock();
     let mut starting = starting.lock();
-    if starting.get(label) != Some(&id) {
+    if starting.get(label).is_none_or(|s| s.id != id) {
         return Err(painter);
     }
     starting.remove(label);
@@ -637,16 +679,23 @@ fn finish_start<V>(
     Ok(())
 }
 
+/// Webview `label`'s painter out of both maps, and its start in flight
+/// cancelled (true). `running` and `starting` are held together, as in
+/// finish_start, so a start ending now is either before this (its painter
+/// is taken here) or after it (refused).
 #[cfg(painter)]
 fn take_and_cancel<V>(
     running: &Mutex<HashMap<String, V>>,
     failed: &Mutex<HashMap<String, V>>,
-    starting: &Mutex<HashMap<String, u64>>,
+    starting: &Mutex<HashMap<String, Starting>>,
     label: &str,
 ) -> (Option<V>, bool) {
-    let r = running.lock().remove(label);
+    let (r, s) = {
+        let mut running = running.lock();
+        let mut starting = starting.lock();
+        (running.remove(label), starting.remove(label).is_some())
+    };
     let f = failed.lock().remove(label);
-    let s = starting.lock().remove(label).is_some();
     (r.or(f), s)
 }
 
@@ -769,8 +818,9 @@ mod native {
         }
     }
 
+    /// Ends a start that did not finish (an error on the way).
     struct StartGuard<'a> {
-        starting: &'a Mutex<HashMap<String, u64>>,
+        starting: &'a Mutex<HashMap<String, super::Starting>>,
         label: String,
         id: u64,
     }
@@ -778,7 +828,7 @@ mod native {
     impl Drop for StartGuard<'_> {
         fn drop(&mut self) {
             let mut starting = self.starting.lock();
-            if starting.get(&self.label) == Some(&self.id) {
+            if starting.get(&self.label).is_some_and(|s| s.id == self.id) {
                 starting.remove(&self.label);
             }
         }
@@ -791,13 +841,19 @@ mod native {
         font: String,
     ) -> Result<(), String> {
         let label = webview.label().to_string();
-        let Some(start_id) = super::begin_start(
-            &painters.windows,
-            &painters.starting,
-            &painters.next_start_id,
-            &label,
-        ) else {
-            return Ok(());
+        let start_id = loop {
+            match super::begin_start(
+                &painters.windows,
+                &painters.starting,
+                &painters.next_start_id,
+                &label,
+            ) {
+                super::Begin::Running => return Ok(()),
+                super::Begin::Wait(mut ended) => {
+                    ended.recv().await;
+                }
+                super::Begin::Go(id) => break id,
+            }
         };
         let _guard = StartGuard {
             starting: &painters.starting,
@@ -870,7 +926,7 @@ mod native {
             if app.run_on_main_thread(move || gpu.close()).is_err() {
                 log::debug!("gpu painter in {label}: the app is closing, its view goes with it");
             }
-            return Err("the webview closed while its painter was starting".into());
+            return Err(super::CANCELLED.into());
         }
         // The painter stopping for good (a GPU error or lost device, a
         // display that keeps refusing drawables, a panic on its thread)
@@ -1102,17 +1158,30 @@ mod tests {
         assert_eq!(running.lock().get("main"), Some(&"main"));
     }
 
+    /// A start that is the one to go on, with its id.
+    #[cfg(painter)]
+    fn begun(
+        running: &Mutex<HashMap<String, &'static str>>,
+        starting: &Mutex<HashMap<String, Starting>>,
+        next_id: &AtomicU64,
+    ) -> u64 {
+        match begin_start(running, starting, next_id, "drawer-term") {
+            Begin::Go(id) => id,
+            Begin::Running => panic!("a painter was left running"),
+            Begin::Wait(_) => panic!("a start was left in flight"),
+        }
+    }
+
     #[cfg(painter)]
     #[test]
     fn closing_while_start_is_in_flight_leaves_no_stale_painter_on_reopen() {
         let running = Arc::new(Mutex::new(HashMap::<String, &'static str>::new()));
         let failed = Arc::new(Mutex::new(HashMap::<String, &'static str>::new()));
-        let starting = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
+        let starting = Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(AtomicU64::new(0));
 
         // 1. First open starts, then blocks in flight.
-        let id1 = begin_start(&running, &starting, &next_id, "drawer-term")
-            .expect("first open should begin start");
+        let id1 = begun(&running, &starting, &next_id);
         let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let r1 = Arc::clone(&running);
@@ -1130,8 +1199,7 @@ mod tests {
         assert!(cancelled, "in-flight start should be cancelled on close");
 
         // 3. Drawer reopens immediately before start #1 finishes: must start a fresh painter.
-        let id2 = begin_start(&running, &starting, &next_id, "drawer-term")
-            .expect("reopen must not return early on a stale painter");
+        let id2 = begun(&running, &starting, &next_id);
 
         // 4. Start #1 finally finishes: must be rejected and not inserted.
         hold_tx.send(()).unwrap();
@@ -1144,5 +1212,94 @@ mod tests {
             Ok(())
         );
         assert_eq!(running.lock().get("drawer-term"), Some(&"fresh-painter"));
+    }
+
+    /// A close and the end of a start at the same time: either the start is
+    /// refused (and its painter closed by the start) or the closer gets the
+    /// painter. Never left running with no webview.
+    #[cfg(painter)]
+    fn closed_as_it_finished(hold_failed: bool) {
+        let running = Mutex::new(HashMap::<String, &'static str>::new());
+        let failed = Mutex::new(HashMap::<String, &'static str>::new());
+        let starting = Mutex::new(HashMap::new());
+        let next_id = AtomicU64::new(0);
+        let id = begun(&running, &starting, &next_id);
+        let both = std::sync::Barrier::new(2);
+        let held = hold_failed.then(|| failed.lock());
+        let (taken, finished) = std::thread::scope(|s| {
+            let closer = s.spawn(|| {
+                both.wait();
+                take_and_cancel(&running, &failed, &starting, "drawer-term").0
+            });
+            both.wait();
+            if hold_failed {
+                // The closer is now as far as it gets without `failed`.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let finished = finish_start(&running, &starting, "drawer-term", id, "painter");
+            drop(held);
+            (closer.join().unwrap(), finished)
+        });
+        assert!(running.lock().is_empty(), "a stale painter was left behind");
+        assert!(
+            taken.is_some() != finished.is_err(),
+            "exactly one side has the painter to close: {taken:?} {finished:?}"
+        );
+        assert!(starting.lock().is_empty());
+    }
+
+    #[cfg(painter)]
+    #[test]
+    fn a_start_that_finishes_midway_through_a_close_leaves_no_painter() {
+        closed_as_it_finished(true);
+    }
+
+    #[cfg(painter)]
+    #[test]
+    fn a_close_and_the_end_of_a_start_at_once_leave_no_painter() {
+        for _ in 0..5000 {
+            closed_as_it_finished(false);
+        }
+    }
+
+    /// A page that loads again while its painter starts asks a second time:
+    /// that start waits for the first and uses its painter, so one webview
+    /// never has two attached.
+    #[cfg(painter)]
+    #[test]
+    fn a_second_start_waits_for_the_first_and_never_attaches_its_own() {
+        let running = Mutex::new(HashMap::new());
+        let failed = Mutex::new(HashMap::new());
+        let starting = Mutex::new(HashMap::new());
+        let next_id = AtomicU64::new(0);
+        let again = || begin_start(&running, &starting, &next_id, "drawer-term");
+        let wait = || match again() {
+            Begin::Wait(rx) => rx,
+            _ => panic!("the second start went on beside the first"),
+        };
+
+        // The first ends well: the second wakes and finds it running.
+        let first = begun(&running, &starting, &next_id);
+        let mut second = wait();
+        assert!(
+            second
+                .try_recv()
+                .is_err_and(|e| !format!("{e:?}").contains("Disconnected"))
+        );
+        finish_start(&running, &starting, "drawer-term", first, "painter").unwrap();
+        assert_eq!(second.blocking_recv(), None);
+        assert!(matches!(again(), Begin::Running));
+
+        // The webview closes under both: the second wakes at once, and a
+        // webview opened again starts its own.
+        take_and_cancel(&running, &failed, &starting, "drawer-term");
+        begun(&running, &starting, &next_id);
+        let mut second = wait();
+        assert_eq!(
+            take_and_cancel(&running, &failed, &starting, "drawer-term"),
+            (None, true)
+        );
+        assert_eq!(second.blocking_recv(), None);
+        begun(&running, &starting, &next_id);
     }
 }
