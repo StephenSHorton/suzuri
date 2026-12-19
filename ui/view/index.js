@@ -13,6 +13,7 @@ import { SmoothScroll } from "./smooth.js"
 export { FORMAT_VERSION, DEFAULT_STYLE }
 export { Screen, decodeHeader, measureCell } from "./frame.js"
 export { encodeKey } from "./keys.js"
+export { openLargeImage } from "./images.js"
 
 // The bundled Gohu, ready for setStyle({ font: GOHU_FONT }): its file ships
 // in fonts/, and the url resolves next to this module (a bundler that

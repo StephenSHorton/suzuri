@@ -84,6 +84,12 @@ pub trait Engine: Send {
     fn selection_text(&self) -> Option<String>;
     /// The link at a cell of the visible screen.
     fn link_at(&self, col: u16, row: u16) -> Option<Link>;
+    /// The visible rows `from..to`, one string per cell: its text, "" for the
+    /// right half of a wide character. For looking at the text without
+    /// holding the engine ([`crate::input::find_image_path`]).
+    fn row_cells(&self, _from: u16, _to: u16) -> Vec<Vec<String>> {
+        Vec::new()
+    }
     /// The bytes reporting a mouse event to the app, when its modes ask.
     fn mouse_report(&self, ev: MouseEvent) -> Option<Vec<u8>>;
     /// Pasted text as bytes for the PTY (bracketed if the app enabled it).
@@ -495,6 +501,20 @@ mod tests {
                     // A link in scrollback is found at its on-screen row.
                     e.feed(b"\r\n\r\n", &mut Vec::new());
                     assert_eq!(e.link_at(15, 0), None);
+                }
+
+                #[test]
+                fn row_cells_keep_columns() {
+                    let e = fed(6, 3, 0, "a絵e\u{301}\r\nb".as_bytes());
+                    assert_eq!(
+                        e.row_cells(0, 9),
+                        vec![
+                            vec!["a", "絵", "", "e\u{301}", " ", " "],
+                            vec!["b", " ", " ", " ", " ", " "],
+                            vec![" "; 6],
+                        ]
+                    );
+                    assert_eq!(e.row_cells(1, 2).len(), 1);
                 }
 
                 #[test]

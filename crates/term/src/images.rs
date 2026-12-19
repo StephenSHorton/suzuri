@@ -12,8 +12,10 @@
 //! In a full-screen app it is anchored to the screen row and dropped when
 //! the app leaves the alternate screen.
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 
+use crate::input;
 use crate::protocols::{KittyPlace, MAX_IMAGE_BYTES};
 
 const MAX_INLINE: usize = 8;
@@ -454,9 +456,417 @@ pub fn read_image(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
+/// Why an image file named by a link is not shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFileError {
+    /// Not an image's name, or a link to a file that is none.
+    NotImage,
+    /// A network or device path, or a link that leads to one. Never opened.
+    NotLocal,
+    /// On a share of another computer's that has a drive letter or is mounted
+    /// in a folder. Never opened here.
+    NetworkDrive,
+    /// No such file, not a regular file, or not readable.
+    Missing,
+    /// Over 12 MiB.
+    TooLarge,
+}
+
+/// The real path of the image file `path` names: absolute, on this computer,
+/// a regular file with an image's extension. A network or device path is
+/// refused before any file call, and links are followed one step at a time so
+/// that one leading to a share is refused before the share is reached.
+pub fn local_image(path: &str) -> Result<PathBuf, ImageFileError> {
+    use ImageFileError::*;
+    let slash = |c: Option<&u8>| matches!(c, Some(b'/' | b'\\'));
+    let b = path.as_bytes();
+    if slash(b.first()) && slash(b.get(1)) {
+        return Err(NotLocal);
+    }
+    if !input::local_path(path, cfg!(windows)) || !has_image_ext(Path::new(path)) {
+        return Err(NotImage);
+    }
+    let shares = Shares::now().ok_or(NotLocal)?;
+    let linkless = follow_links(Path::new(path), &shares)?;
+    // No link is left in it, so this reaches nothing new: it gives the name
+    // as the disk has it (case, 8.3 names).
+    let real = std::fs::canonicalize(&linkless).map_err(|_| Missing)?;
+    split_local(&real, &shares)?;
+    if !has_image_ext(&real) {
+        return Err(NotImage);
+    }
+    match std::fs::symlink_metadata(&real) {
+        Ok(m) if m.is_file() => Ok(real),
+        _ => Err(Missing),
+    }
+}
+
+/// The bytes of the image file `path` names ([`local_image`]).
+pub fn read_local_image(path: &str) -> Result<Vec<u8>, ImageFileError> {
+    use std::io::Read;
+    let real = local_image(path)?;
+    let file = std::fs::File::open(&real).map_err(|_| ImageFileError::Missing)?;
+    let mut data = Vec::new();
+    // One byte past the limit tells a file that is too large, also one that
+    // grows while it is read.
+    file.take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| ImageFileError::Missing)?;
+    if data.len() > MAX_IMAGE_BYTES {
+        return Err(ImageFileError::TooLarge);
+    }
+    Ok(data)
+}
+
+fn has_image_ext(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| input::IMAGE_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// An absolute path's root and the names under it; an error when it is not on
+/// a local disk.
+fn split_local<'a>(
+    p: &'a Path,
+    shares: &Shares,
+) -> Result<(PathBuf, Vec<Component<'a>>), ImageFileError> {
+    let mut parts = p.components();
+    #[cfg(windows)]
+    let root = {
+        use std::path::Prefix;
+        let Some(Component::Prefix(pre)) = parts.next() else {
+            return Err(ImageFileError::NotLocal);
+        };
+        let (Prefix::Disk(d) | Prefix::VerbatimDisk(d)) = pre.kind() else {
+            return Err(ImageFileError::NotLocal);
+        };
+        let root = format!("{}:\\", d as char);
+        shares.drive(&root)?;
+        PathBuf::from(root)
+    };
+    #[cfg(not(windows))]
+    let root = PathBuf::from("/");
+    if parts.next() != Some(Component::RootDir) {
+        return Err(ImageFileError::NotLocal);
+    }
+    let names: Vec<_> = parts.collect();
+    // The automounter's folders: a name in them is another computer.
+    #[cfg(not(windows))]
+    if let Some(Component::Normal(n)) = names.first()
+        && (n.eq_ignore_ascii_case("net") || n.eq_ignore_ascii_case("Network"))
+    {
+        return Err(ImageFileError::NotLocal);
+    }
+    #[cfg(not(windows))]
+    if shares.0.iter().any(|s| under(p, s)) {
+        return Err(ImageFileError::NetworkDrive);
+    }
+    Ok((root, names))
+}
+
+/// Where other computers' disks are on this one, as the system lists them:
+/// no share is asked. Windows is asked by drive letter, the others once for
+/// the folders they are mounted in.
+#[cfg(windows)]
+struct Shares;
+
+#[cfg(windows)]
+impl Shares {
+    fn now() -> Option<Shares> {
+        Some(Shares)
+    }
+
+    /// Whether a drive (`C:\`) is a disk of this computer.
+    fn drive(&self, root: &str) -> Result<(), ImageFileError> {
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated string that outlives the call.
+        match unsafe { GetDriveTypeW(wide.as_ptr()) } {
+            // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM, DRIVE_RAMDISK (winbase.h).
+            2 | 3 | 5 | 6 => Ok(()),
+            // DRIVE_NO_ROOT_DIR: a drive that was taken out.
+            1 => Err(ImageFileError::Missing),
+            // DRIVE_REMOTE, or one it can't tell.
+            _ => Err(ImageFileError::NetworkDrive),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct Shares(Vec<PathBuf>);
+
+#[cfg(target_os = "macos")]
+impl Shares {
+    fn now() -> Option<Shares> {
+        use std::os::unix::ffi::OsStrExt;
+        // MNT_NOWAIT: from the system's own table, asking no disk.
+        // SAFETY: a null buffer asks for the count alone.
+        let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        // Room for a few mounted since the count.
+        let room = usize::try_from(count).ok()? + 8;
+        // SAFETY: statfs is plain numbers and byte arrays; zero is a value.
+        let mut table: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; room];
+        let bytes = libc::c_int::try_from(room * std::mem::size_of::<libc::statfs>()).ok()?;
+        // SAFETY: the buffer is `bytes` long.
+        let got = unsafe { libc::getfsstat(table.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+        let remote = table
+            .iter()
+            .take(usize::try_from(got).ok()?)
+            .filter(|m| m.f_flags & (libc::MNT_LOCAL as u32) == 0);
+        Some(Shares(
+            remote
+                .map(|m| {
+                    // SAFETY: the system ends the name with a NUL.
+                    let name = unsafe { std::ffi::CStr::from_ptr(m.f_mntonname.as_ptr()) };
+                    PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()))
+                })
+                .collect(),
+        ))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl Shares {
+    fn now() -> Option<Shares> {
+        const REMOTE: [&str; 8] = [
+            "nfs",
+            "cifs",
+            "smb",
+            "afs",
+            "9p",
+            "ceph",
+            "autofs",
+            "fuse.sshfs",
+        ];
+        let table = std::fs::read_to_string("/proc/self/mounts").ok()?;
+        let mounts = table.lines().filter_map(|line| {
+            let mut part = line.split(' ').skip(1);
+            let (place, kind) = (part.next()?, part.next()?);
+            let remote = REMOTE.iter().any(|r| kind.starts_with(r));
+            remote.then(|| PathBuf::from(place.replace("\\040", " ")))
+        });
+        Some(Shares(mounts.collect()))
+    }
+}
+
+/// Whether `path` is `mount` or in it, in any letter case: a Mac's disk takes
+/// `/volumes/share` for `/Volumes/Share`.
+#[cfg(any(not(windows), test))]
+fn under(path: &Path, mount: &Path) -> bool {
+    let names = |p: &Path| {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    names(path).starts_with(&names(mount))
+}
+
+/// `path` with every link in it followed, looking at one name at a time and
+/// never through a link: each target is checked before it is touched.
+fn follow_links(path: &Path, shares: &Shares) -> Result<PathBuf, ImageFileError> {
+    use ImageFileError::{Missing, NotLocal};
+    // Windows takes `..` out of a path before it looks at the disk, and may
+    // turn a device's name (NUL) into a device path.
+    #[cfg(windows)]
+    let path = &std::path::absolute(path).map_err(|_| Missing)?;
+    let (mut at, names) = split_local(path, shares)?;
+    // Names still to walk, the next one last.
+    let mut todo: Vec<OsString> = Vec::new();
+    let push = |todo: &mut Vec<OsString>, names: Vec<Component>| {
+        todo.extend(names.iter().rev().map(|c| c.as_os_str().to_os_string()))
+    };
+    push(&mut todo, names);
+    let mut links = 0;
+    while let Some(name) = todo.pop() {
+        if name == "." {
+            continue;
+        }
+        if name == ".." {
+            at.pop();
+            continue;
+        }
+        let next = at.join(&name);
+        // Again for a name reached by `..` or a relative link.
+        #[cfg(not(windows))]
+        split_local(&next, shares)?;
+        let meta = std::fs::symlink_metadata(&next).map_err(|_| Missing)?;
+        // On Windows junctions are links here too.
+        if !meta.file_type().is_symlink() {
+            at = next;
+            continue;
+        }
+        links += 1;
+        if links > 32 {
+            return Err(Missing);
+        }
+        let to = std::fs::read_link(&next).map_err(|_| Missing)?;
+        let parts: Vec<_> = to.components().collect();
+        match parts.first() {
+            // `\x` on Windows: from the root of the same drive.
+            Some(Component::RootDir) if cfg!(windows) => {
+                at = at.ancestors().last().unwrap_or(&at).to_path_buf();
+                push(&mut todo, parts[1..].to_vec());
+            }
+            Some(Component::Prefix(_) | Component::RootDir) => {
+                let (root, names) = split_local(&to, shares).map_err(|_| NotLocal)?;
+                at = root;
+                push(&mut todo, names);
+            }
+            _ => push(&mut todo, parts),
+        }
+    }
+    Ok(at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty folder of this test's own, gone after it.
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new(tag: &str) -> Folder {
+            let p = std::env::temp_dir().join(format!("rsz-img-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Folder(p)
+        }
+        fn path(&self, name: &str) -> String {
+            self.0.join(name).to_str().unwrap().to_string()
+        }
+        fn file(&self, name: &str, data: &[u8]) -> String {
+            std::fs::write(self.path(name), data).unwrap();
+            self.path(name)
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn local_images_are_read() {
+        use ImageFileError::*;
+        let d = Folder::new("read");
+        let a = d.file("a b.PNG", b"data");
+        assert_eq!(read_local_image(&a).unwrap(), b"data");
+        assert_eq!(read_local_image(&d.path("none.png")), Err(Missing));
+        std::fs::create_dir(d.path("dir.png")).unwrap();
+        assert_eq!(read_local_image(&d.path("dir.png")), Err(Missing));
+        assert_eq!(
+            read_local_image(&d.path("dir.png/../a b.PNG")).unwrap(),
+            b"data"
+        );
+        assert_eq!(read_local_image(&d.file("a.txt", b"x")), Err(NotImage));
+        assert_eq!(read_local_image("a.png"), Err(NotImage));
+        let max = d.file("max.png", &vec![0; MAX_IMAGE_BYTES]);
+        assert_eq!(read_local_image(&max).unwrap().len(), MAX_IMAGE_BYTES);
+        let big = d.file("big.png", &vec![0; MAX_IMAGE_BYTES + 1]);
+        assert_eq!(read_local_image(&big), Err(TooLarge));
+        // It is still a link: the click says why it does not show.
+        assert!(local_image(&big).is_ok());
+    }
+
+    #[test]
+    fn network_images_are_refused() {
+        for p in [
+            r"\\127.0.0.1\c$\a.png",
+            "//127.0.0.1/c$/a.png",
+            r"\/127.0.0.1\c$\a.png",
+            r"\\?\C:\a.png",
+            r"\\.\C:\a.png",
+        ] {
+            assert_eq!(local_image(p), Err(ImageFileError::NotLocal), "{p}");
+            assert_eq!(read_local_image(p), Err(ImageFileError::NotLocal), "{p}");
+        }
+        // What a link's target is put through.
+        #[cfg(windows)]
+        let targets = [
+            r"\\server\share\x",
+            r"\\?\UNC\server\share\x",
+            r"\\?\Volume{0}\x",
+            r"C:x",
+        ];
+        #[cfg(not(windows))]
+        let targets = ["/net/server/x", "/Network/server/x"];
+        for p in targets {
+            assert_eq!(
+                split_local(Path::new(p), &Shares::now().unwrap()),
+                Err(ImageFileError::NotLocal),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_share_is_known_in_any_letter_case() {
+        let share = Path::new("/Volumes/Share");
+        for p in [
+            "/Volumes/Share",
+            "/Volumes/Share/a.png",
+            "/volumes/share/a.png",
+        ] {
+            assert!(under(Path::new(p), share), "{p}");
+        }
+        for p in ["/Volumes/Shared/a.png", "/Volumes/a.png", "/Share/a.png"] {
+            assert!(!under(Path::new(p), share), "{p}");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            split_local(
+                Path::new("/volumes/share/a.png"),
+                &Shares(vec![share.into()])
+            ),
+            Err(ImageFileError::NetworkDrive)
+        );
+    }
+
+    /// Windows: a junction needs no special right.
+    #[cfg(windows)]
+    #[test]
+    fn links_to_images_are_followed() {
+        let d = Folder::new("junction");
+        std::fs::create_dir(d.path("real")).unwrap();
+        d.file(r"real\a.png", b"data");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([d.path("link"), d.path("real")])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(read_local_image(&d.path(r"link\a.png")).unwrap(), b"data");
+        let real = local_image(&d.path(r"link\a.png")).unwrap();
+        assert!(real.ends_with(r"real\a.png"), "{real:?}");
+        // A symlink to a share, where this account may make one.
+        let share = r"\\127.0.0.1\none\a.png";
+        match std::os::windows::fs::symlink_file(share, d.path("s.png")) {
+            Ok(()) => {
+                assert_eq!(local_image(&d.path("s.png")), Err(ImageFileError::NotLocal))
+            }
+            Err(e) => eprintln!("a link to a share was not tried: {e}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_to_images_are_followed() {
+        use ImageFileError::*;
+        use std::os::unix::fs::symlink;
+        let d = Folder::new("links");
+        let a = d.file("a.png", b"data");
+        let t = d.file("a.txt", b"text");
+        symlink(&a, d.path("abs.png")).unwrap();
+        symlink("a.png", d.path("rel.png")).unwrap();
+        symlink(&t, d.path("text.png")).unwrap();
+        symlink("loop.png", d.path("loop.png")).unwrap();
+        symlink("/net/server/a.png", d.path("net.png")).unwrap();
+        assert_eq!(read_local_image(&d.path("abs.png")).unwrap(), b"data");
+        assert_eq!(read_local_image(&d.path("rel.png")).unwrap(), b"data");
+        assert_eq!(read_local_image(&d.path("text.png")), Err(NotImage));
+        assert_eq!(read_local_image(&d.path("loop.png")), Err(Missing));
+        assert_eq!(read_local_image(&d.path("net.png")), Err(NotLocal));
+    }
 
     #[test]
     fn sizes_like_go() {

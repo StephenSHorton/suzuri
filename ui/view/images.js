@@ -120,31 +120,9 @@ export class PaneImages {
     this.layer.remove()
   }
 
-  // Go's image modal: the image as large as the window allows, its name
-  // under it. One at a time on the page: it replaces any other view's.
   openLarge(im) {
     this.closeLarge()
-    this.doc.querySelector?.(".img-modal")?.remove()
-    const doc = this.doc, win = this.win
-    const modal = doc.createElement("div")
-    modal.className = "img-modal"
-    const c = doc.createElement("canvas")
-    const maxW = win.innerWidth * 0.9
-    const maxH = win.innerHeight * 0.82
-    const s = Math.min(maxW / im.bitmap.width, maxH / im.bitmap.height, 1)
-    const dpr = win.devicePixelRatio || 1
-    c.width = Math.round(im.bitmap.width * s * dpr)
-    c.height = Math.round(im.bitmap.height * s * dpr)
-    c.style.width = `${Math.round(im.bitmap.width * s)}px`
-    c.style.height = `${Math.round(im.bitmap.height * s)}px`
-    c.getContext("2d").drawImage(im.bitmap, 0, 0, c.width, c.height)
-    const cap = doc.createElement("div")
-    cap.className = "cap"
-    cap.textContent = im.path || im.name
-    modal.append(c, cap)
-    modal.addEventListener("click", () => this.closeLarge())
-    doc.body.append(modal)
-    this.modal = modal
+    this.modal = openLargeImage(im, this.doc)
   }
 
   // Closes this view's large image; true if one was open.
@@ -155,6 +133,35 @@ export class PaneImages {
     m.remove()
     return true
   }
+}
+
+// Go's image modal: the image as large as the window allows, its path or
+// name under it. One at a time on the page: it replaces any other. A click
+// closes it (as does removing the element it returns). The image is drawn
+// before this returns, so the bitmap may be closed then.
+// im: {bitmap, path?, name?}
+export function openLargeImage(im, doc = globalThis.document) {
+  const win = doc.defaultView || globalThis
+  doc.querySelector?.(".img-modal")?.remove()
+  const modal = doc.createElement("div")
+  modal.className = "img-modal"
+  const c = doc.createElement("canvas")
+  const maxW = win.innerWidth * 0.9
+  const maxH = win.innerHeight * 0.82
+  const s = Math.min(maxW / im.bitmap.width, maxH / im.bitmap.height, 1)
+  const dpr = win.devicePixelRatio || 1
+  c.width = Math.round(im.bitmap.width * s * dpr)
+  c.height = Math.round(im.bitmap.height * s * dpr)
+  c.style.width = `${Math.round(im.bitmap.width * s)}px`
+  c.style.height = `${Math.round(im.bitmap.height * s)}px`
+  c.getContext("2d").drawImage(im.bitmap, 0, 0, c.width, c.height)
+  const cap = doc.createElement("div")
+  cap.className = "cap"
+  cap.textContent = im.path || im.name || ""
+  modal.append(c, cap)
+  modal.addEventListener("click", () => modal.remove())
+  doc.body.append(modal)
+  return modal
 }
 
 // Go fitPreferNative: native size when it fits, else scaled down uniformly.

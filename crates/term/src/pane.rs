@@ -28,7 +28,7 @@ use crate::engine::{Engine, EngineEvent, Link, SelectKind};
 use crate::fg::Probe;
 use crate::ghostty::Ghostty;
 use crate::images::{self, Changes, ImageData, Images, MARK_REACH, Placement};
-use crate::input::MouseEvent;
+use crate::input::{self, MouseEvent};
 use crate::palette;
 use crate::protocols::{Kitty, KittyPlace, Notice, ProtoEvent, ProtoSink, Protocols};
 use crate::shell::{self, OscFilter, ShellEvent};
@@ -1091,8 +1091,35 @@ impl Pane {
         self.shared.engine.lock().selection_text()
     }
 
+    /// The link at a visible cell: an OSC 8 hyperlink, a URL in the text, or
+    /// the path of an image file on this computer (as its `file://` URL).
+    /// Looking for the file reads the disk, so call it off a UI thread; the
+    /// engine is not held meanwhile.
     pub fn link_at(&self, col: u16, row: u16) -> Option<Link> {
-        self.shared.engine.lock().link_at(col, row)
+        let (rows, top, col, row) = {
+            let e = self.shared.engine.lock();
+            let (cols, rows) = e.size();
+            let col = col.min(cols.saturating_sub(1));
+            let row = row.min(rows.saturating_sub(1));
+            if let Some(l) = e.link_at(col, row) {
+                return Some(l);
+            }
+            let reach = input::PATH_REACH as u16;
+            let top = row.saturating_sub(reach);
+            (e.row_cells(top, row + reach + 1), top, col, row)
+        };
+        let windows = cfg!(windows);
+        let at = ((row - top) as usize, col as usize);
+        let hit = input::find_image_path(&rows, at.0, at.1, windows, &mut |p| {
+            images::local_image(p).is_ok()
+        })?;
+        Some(Link {
+            url: input::file_url(&hit.path, windows),
+            row,
+            x0: hit.x0 as u16,
+            x1: hit.x1 as u16,
+            osc8: false,
+        })
     }
 
     /// Report a mouse event to the app if its modes ask for it. Returns
@@ -1855,6 +1882,73 @@ mod anyhow_like {
         fn from(e: T) -> Self {
             E(e.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    /// An image file's path is a link on every row it is wrapped over, on
+    /// the main screen and in a full-screen app; a URL in the same text wins.
+    #[test]
+    fn an_image_path_is_a_link() {
+        // A program that prints a word and then stays quiet.
+        let command: &[&str] = if cfg!(windows) {
+            &["cmd.exe", "/d", "/c", "echo ready& pause >nul"]
+        } else {
+            &["/bin/sh", "-c", "echo ready; read x"]
+        };
+        let cfg = PaneConfig {
+            // Room for a third of a long temp folder's path.
+            cols: 120,
+            rows: 10,
+            command: Some(command.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        };
+        let pane = Pane::spawn(cfg, Arc::new(|_| {})).unwrap();
+        let start = Instant::now();
+        while !pane.screen_text().contains("ready") {
+            assert!(start.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let dir = std::env::temp_dir().join(format!("rsz-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a-long-name-for-a-shot.png");
+        std::fs::write(&file, b"x").unwrap();
+        let path = file.to_str().unwrap().to_string();
+        let url = input::file_url(&path, cfg!(windows));
+        // As Claude Code prints it: cut to the width, the rest indented.
+        let third = path.len() / 3;
+        let (head, tail) = path.split_at(third);
+        let (mid, tail) = tail.split_at(third);
+        for screen in ["\x1b[2J\x1b[H", "\x1b[?1049h\x1b[2J\x1b[H"] {
+            // Into the engine, as the program's output is.
+            let text =
+                format!("{screen}see {head}\r\n    {mid}\r\n    {tail}. ok\r\nhttps://x.y/a.png");
+            pane.shared
+                .engine
+                .lock()
+                .feed(text.as_bytes(), &mut Vec::new());
+            for (row, len) in [(0, head.len()), (1, mid.len()), (2, tail.len())] {
+                let want = Link {
+                    url: url.clone(),
+                    row,
+                    x0: 4,
+                    x1: 4 + len as u16,
+                    osc8: false,
+                };
+                assert_eq!(pane.link_at(4, row), Some(want), "row {row}");
+            }
+            assert_eq!(pane.link_at(1, 0), None);
+            assert_eq!(pane.link_at(3, 3).unwrap().url, "https://x.y/a.png");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(pane.link_at(4, 0), None, "the file is gone");
+        let _ = std::fs::remove_dir_all(&dir);
+        pane.close();
+        pane.join();
     }
 }
 

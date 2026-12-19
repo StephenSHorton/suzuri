@@ -1048,8 +1048,9 @@ struct LinkOut {
     x1: u16,
 }
 
-/// The link (OSC 8 or a URL in the text) at a visible cell, if any.
-#[tauri::command]
+/// The link (OSC 8, a URL or an image file's path in the text) at a visible
+/// cell, if any. Async: a path is looked up on disk, off the main thread.
+#[tauri::command(async)]
 fn pane_link(panes: State<'_, Arc<Panes>>, id: u32, col: u16, row: u16) -> Option<LinkOut> {
     let Link {
         url, row, x0, x1, ..
@@ -1130,6 +1131,35 @@ fn open_url(url: String) -> Result<Option<String>, String> {
     }
     system_open(&url)?;
     Ok(None)
+}
+
+/// Why `read_image_file` gave no image: the line to show, or none when the
+/// link is not for the image view and opens with `open_url` as any file link
+/// does: not an image, too large to show, or on a drive letter or mount that
+/// the person gave a share (only a program's own link names one of those; a
+/// path in the text is never looked for there).
+#[derive(Debug, Serialize, PartialEq)]
+struct NoImage {
+    line: Option<&'static str>,
+}
+
+/// The bytes of the image a `file://` link names, for the large view
+/// (ui/images.js). Async: read off the main thread.
+#[tauri::command(async)]
+fn read_image_file(url: String) -> Result<tauri::ipc::Response, NoImage> {
+    image_bytes(&url).map(tauri::ipc::Response::new)
+}
+
+fn image_bytes(url: &str) -> Result<Vec<u8>, NoImage> {
+    use rsz_term::images::{ImageFileError::*, read_local_image};
+    let path = rsz_term::input::file_url_path(url).ok_or(NoImage { line: None })?;
+    read_local_image(&path).map_err(|e| NoImage {
+        line: match e {
+            NotImage | NetworkDrive | TooLarge => None,
+            NotLocal => Some("image is not on this computer"),
+            Missing => Some("image not found"),
+        },
+    })
 }
 
 /// Whether opening a local file would launch something: an executable
@@ -1564,6 +1594,7 @@ fn main() {
             pane_mouse,
             pane_link,
             open_url,
+            read_image_file,
             debug_pane,
             kept_list,
             pane_attach,
@@ -1626,6 +1657,30 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_image_link_gives_bytes_or_a_line() {
+        use super::{NoImage, image_bytes};
+        let name = format!("rsz a#b {}.png", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        std::fs::write(&file, b"data").unwrap();
+        let url = rsz_term::input::file_url(file.to_str().unwrap(), cfg!(windows));
+        assert_eq!(image_bytes(&url).unwrap(), b"data");
+        std::fs::remove_file(&file).unwrap();
+        let line = |url: &str| image_bytes(url).unwrap_err().line;
+        assert_eq!(line(&url), Some("image not found"));
+        assert_eq!(
+            line("file:////server/share/a.png"),
+            Some("image is not on this computer")
+        );
+        // Not for the view: open_url has them, as before.
+        assert_eq!(line("file://server/share/a.png"), None);
+        assert_eq!(line(&url.replace(".png", ".txt")), None);
+        assert_eq!(
+            serde_json::to_value(NoImage { line: None }).unwrap(),
+            serde_json::json!({ "line": null })
+        );
+    }
+
     #[test]
     fn an_ack_before_the_pane_is_in_the_map_is_held_then_handed_over() {
         use super::{get_or_hold, insert_taking_held};

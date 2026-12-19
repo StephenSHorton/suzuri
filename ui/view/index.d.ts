@@ -31,7 +31,8 @@ export interface MouseEv {
   ctrl: boolean
 }
 
-/** A link at a visible cell (OSC 8 or a URL in the text). */
+/** A link at a visible cell: OSC 8, a URL in the text, or an image file's path in
+ *  the text (its file:// URL). */
 export interface Link {
   url: string
   row: number
@@ -218,5 +219,14 @@ export interface MountOptions {
    *  host.scroll calls over ~0.3 s. false: one host.scroll per wheel step. */
   smoothScroll?: boolean
 }
+
+/** Show an image as large as the window allows, its path or name under it, as a
+ *  click on an inline image does: for a host whose openUrl shows an image file
+ *  itself. One at a time on the page. A click closes it, and so does remove() on
+ *  the element returned (the host's Escape). The bitmap may be closed after. */
+export function openLargeImage(
+  im: { bitmap: ImageBitmap; path?: string | null; name?: string },
+  doc?: Document,
+): HTMLElement
 
 export function mount(el: HTMLElement, host: TermHost, opts?: MountOptions): TermView

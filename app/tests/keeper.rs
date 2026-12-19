@@ -299,6 +299,40 @@ fn the_host_answers_the_calls_the_app_makes() {
     });
 }
 
+/// A kept pane finds an image file's path as an open one does, and its
+/// answer has what the app reads (app/src/keeper.rs link_at).
+#[test]
+fn the_host_finds_an_image_path() {
+    let d = Folder::new("l");
+    start_host(&d.0, 5, &[SH]);
+    let (v, _) = viewer(&d.0, 5);
+    let file = d.0.join("shot.png");
+    std::fs::write(&file, b"x").unwrap();
+    let path = file.to_str().unwrap();
+    v.input(format!("echo :: {path}\r").as_bytes()).unwrap();
+    let mut at = None;
+    wait_for("the path", || {
+        at = screen(&d.0, 5)
+            .lines()
+            .position(|l| l.starts_with(&format!(":: {path}")));
+        at.is_some()
+    });
+    // Nothing has scrolled: the line's number is its row.
+    let row = at.unwrap();
+    let c = Conn::connect(&dir::sock_path(&d.0, 5), "control", "test", |_| {}).unwrap();
+    let url = rsz_term::input::file_url(path, cfg!(windows));
+    assert_eq!(
+        c.call(json!({ "t": "link", "col": 10, "row": row }))
+            .unwrap(),
+        json!({ "url": url, "row": row, "x0": 3, "x1": 3 + path.len(), "osc8": false })
+    );
+    assert_eq!(
+        c.call(json!({ "t": "link", "col": 0, "row": row }))
+            .unwrap(),
+        serde_json::Value::Null
+    );
+}
+
 /// What the extra hop costs: a key typed to the frame that shows it, in
 /// the app's own process and through a host. Run with --ignored --nocapture.
 #[test]

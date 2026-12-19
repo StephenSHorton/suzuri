@@ -236,6 +236,224 @@ pub fn file_url_path(url: &str) -> Option<String> {
     Some(path)
 }
 
+/// The `file://` URL of an absolute local path, percent-encoded so that
+/// [`file_url_path`] gives the same path back (on Windows with `/` for `\`).
+pub fn file_url(path: &str, windows: bool) -> String {
+    let mut out = String::from(if windows { "file:///" } else { "file://" });
+    for b in path.bytes() {
+        match b {
+            b'\\' if windows => out.push('/'),
+            b'/' | b':' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            _ if b.is_ascii_alphanumeric() => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The image files a path in the text may name.
+pub const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+/// Whether `path` reads as an absolute path on this computer: `C:\` or `C:/`
+/// on Windows, `/` elsewhere. Never `\\server`, `//server`, `\\?\` or
+/// `\\.\`: only asking whether such a file exists can send the person's
+/// sign-in to another computer, so this is asked before any file call.
+pub fn local_path(path: &str, windows: bool) -> bool {
+    let b = path.as_bytes();
+    if path.chars().any(char::is_control) {
+        return false;
+    }
+    if !windows {
+        return b.first() == Some(&b'/') && b.get(1) != Some(&b'/');
+    }
+    b.len() > 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/')
+        // No file name holds these; a second ':' is an alternate stream.
+        && !path[3..].contains(['<', '>', ':', '"', '|', '?', '*'])
+}
+
+/// An image path found at the pointer: its columns x0..x1 (end exclusive) on
+/// the pointed row, which may be one of several the path is wrapped over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathSpan {
+    pub x0: usize,
+    pub x1: usize,
+    pub path: String,
+}
+
+/// How many rows above and below the pointed one [`find_image_path`] reads:
+/// a path may be wrapped over three rows.
+pub const PATH_REACH: usize = 2;
+
+/// The most `exists` calls one [`find_image_path`] makes.
+pub const PATH_CHECKS: usize = 16;
+
+/// The absolute local path of an image file at (`row`, `col`). `rows` has one
+/// string per cell: its text, "" for the right half of a wide character.
+///
+/// The text alone can't say where a path with spaces ends or whether a
+/// program wrapped it onto the next row, so `exists` settles it: it is asked
+/// about at most [`PATH_CHECKS`] paths, and only ever about a [`local_path`]
+/// with an image's extension.
+pub fn find_image_path(
+    rows: &[Vec<String>],
+    row: usize,
+    col: usize,
+    windows: bool,
+    exists: &mut dyn FnMut(&str) -> bool,
+) -> Option<PathSpan> {
+    // What joins each pair of rows: nothing (cut mid-word) or the space the
+    // wrap took.
+    const ONE: &[&[&str]] = &[&[]];
+    const TWO: &[&[&str]] = &[&[""], &[" "]];
+    const THREE: &[&[&str]] = &[&["", ""], &[" ", ""], &["", " "], &[" ", " "]];
+    // (rows above the pointed one, joins), the fewest rows first.
+    let tries = [
+        (0, ONE),
+        (0, TWO),
+        (1, TWO),
+        (1, THREE),
+        (0, THREE),
+        (2, THREE),
+    ];
+    let mut left = PATH_CHECKS;
+    for (up, joins) in tries {
+        let Some(top) = row.checked_sub(up) else {
+            continue;
+        };
+        for seams in joins {
+            let last = top + seams.len();
+            if last >= rows.len() {
+                continue;
+            }
+            let text = joined(&rows[top..=last], top, seams);
+            if let Some(hit) = path_in(&text, (top, last), (row, col), windows, &mut left, exists) {
+                return Some(hit);
+            }
+            if left == 0 {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// A char of the joined rows and its cell: row, first column, end column.
+/// None for a seam's space.
+type At = (char, Option<(usize, usize, usize)>);
+
+/// `rows` as one line, without the blanks and box borders around each.
+fn joined(rows: &[Vec<String>], top: usize, seams: &[&str]) -> Vec<At> {
+    let edge = |c: &String| c.trim().is_empty() || matches!(c.as_str(), "│" | "┃" | "║");
+    let mut out: Vec<At> = Vec::new();
+    for (i, cells) in rows.iter().enumerate() {
+        if i > 0 {
+            out.extend(seams[i - 1].chars().map(|c| (c, None)));
+        }
+        let from = cells.iter().position(|c| !edge(c)).unwrap_or(cells.len());
+        let to = cells.iter().rposition(|c| !edge(c)).map_or(from, |n| n + 1);
+        for x in from..to {
+            let wide = cells.get(x + 1).is_some_and(|c| c.is_empty());
+            let cell = (top + i, x, x + 1 + wide as usize);
+            out.extend(cells[x].chars().map(|c| (c, Some(cell))));
+        }
+    }
+    out
+}
+
+/// Where a path may start: after a blank, a quote, an opening bracket or the
+/// like. Not after a word, a dot or a slash: `a/b.png`, `./b.png`, `//b.png`
+/// and `\\?\C:\b.png` hold no absolute local path, and `host:/b.png` is
+/// another computer's.
+fn path_boundary(before: Option<char>) -> bool {
+    before.is_none_or(|c| c.is_whitespace() || !c.is_ascii() || "\"'`([{<>=,;|*@+".contains(c))
+}
+
+/// The length of an image extension, with its dot, that ends a name at
+/// `text[i..]`.
+fn ext_at(text: &[At], i: usize) -> Option<usize> {
+    if text[i].0 != '.' {
+        return None;
+    }
+    let len = text[i + 1..]
+        .iter()
+        .take_while(|t| t.0.is_ascii_alphanumeric())
+        .count();
+    let ext: String = text[i + 1..i + 1 + len].iter().map(|t| t.0).collect();
+    let ends = match text.get(i + 1 + len).map(|t| t.0) {
+        Some('_' | '-' | '/' | '\\') => false,
+        // x.png.bak, but not a full stop.
+        Some('.') => !text
+            .get(i + 2 + len)
+            .is_some_and(|t| t.0.is_ascii_alphanumeric()),
+        _ => true,
+    };
+    let image = IMAGE_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e));
+    (ends && image).then_some(len + 1)
+}
+
+/// The path in `text` that covers the cell `at`, starts on row `span.0` and
+/// ends on row `span.1`: the nearest start and end that name a file.
+fn path_in(
+    text: &[At],
+    span: (usize, usize),
+    at: (usize, usize),
+    windows: bool,
+    left: &mut usize,
+    exists: &mut dyn FnMut(&str) -> bool,
+) -> Option<PathSpan> {
+    let on_row = |t: &At, row: usize| t.1.is_some_and(|c| c.0 == row);
+    let begins = |i: usize| {
+        let ch = |k: usize| text.get(i + k).map(|t| t.0);
+        let shape = if windows {
+            ch(0).is_some_and(|c| c.is_ascii_alphabetic())
+                && ch(1) == Some(':')
+                && matches!(ch(2), Some('\\' | '/'))
+        } else {
+            ch(0) == Some('/') && ch(1) != Some('/')
+        };
+        shape && on_row(&text[i], span.0) && path_boundary(i.checked_sub(1).map(|p| text[p].0))
+    };
+    let ends: Vec<usize> = (0..text.len())
+        .filter_map(|i| ext_at(text, i).map(|n| i + n))
+        .filter(|&end| on_row(&text[end - 1], span.1))
+        .collect();
+    if ends.is_empty() {
+        return None;
+    }
+    for start in (0..text.len()).rev().filter(|&i| begins(i)) {
+        for &end in ends.iter().filter(|&&e| e > start) {
+            let cells = || {
+                text[start..end]
+                    .iter()
+                    .filter_map(|t| t.1)
+                    .filter(|c| c.0 == at.0)
+            };
+            let (Some(first), Some(last)) = (cells().next(), cells().next_back()) else {
+                continue;
+            };
+            let (x0, x1) = (first.1, last.2);
+            if !(x0..x1).contains(&at.1) {
+                continue;
+            }
+            let path: String = text[start..end].iter().map(|t| t.0).collect();
+            if !local_path(&path, windows) {
+                continue;
+            }
+            if *left == 0 {
+                return None;
+            }
+            *left -= 1;
+            if exists(&path) {
+                return Some(PathSpan { x0, x1, path });
+            }
+        }
+    }
+    None
+}
+
 /// Extensions the system opener would run rather than show: apps, scripts,
 /// installers and shortcuts on Mac and Windows. A link to one is revealed
 /// in the file manager instead, since its visible text can say anything.
@@ -517,6 +735,220 @@ mod tests {
         assert_eq!(file_url_path("file:///tmp/%zz"), None);
         assert_eq!(file_url_path("file:///tmp/%00x"), None);
         assert_eq!(file_url_path("https://a.b/x"), None);
+    }
+
+    /// Text as rows of cells: a wide character takes two.
+    fn cells(lines: &[&str]) -> Vec<Vec<String>> {
+        let mut rows = Vec::new();
+        for l in lines {
+            let mut row = Vec::new();
+            for c in l.chars() {
+                row.push(c.to_string());
+                if unicode_width::UnicodeWidthChar::width(c) == Some(2) {
+                    row.push(String::new());
+                }
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
+    type Found = Option<(usize, usize, String)>;
+
+    /// The path at (row, column) when only `files` exist, and what was asked.
+    fn find(
+        lines: &[&str],
+        at: (usize, usize),
+        windows: bool,
+        files: &[&str],
+    ) -> (Found, Vec<String>) {
+        let mut asked = Vec::new();
+        let hit = find_image_path(&cells(lines), at.0, at.1, windows, &mut |p| {
+            asked.push(p.to_string());
+            files.contains(&p)
+        });
+        assert!(asked.len() <= PATH_CHECKS, "{asked:?}");
+        (hit.map(|h| (h.x0, h.x1, h.path)), asked)
+    }
+
+    #[test]
+    fn image_paths_in_prose() {
+        let p = r"C:\Users\me\_ref\dock-wide.jpg";
+        for (line, x0) in [
+            (p.to_string(), 0),
+            (format!("see {p}."), 4),
+            (format!("`{p}`:"), 1),
+            (format!("(\"{p}\")"), 2),
+            (format!("[{p}], and"), 1),
+            (format!("- {p}:12 is it"), 2),
+            (format!("● Read({p})"), 7),
+            (format!("@{p}"), 1),
+        ] {
+            let want = Some((x0, x0 + p.len(), p.to_string()));
+            for x in [x0, x0 + 9, x0 + p.len() - 1] {
+                assert_eq!(find(&[&line], (0, x), true, &[p]).0, want, "{line} at {x}");
+            }
+            assert_eq!(find(&[&line], (0, x0 + p.len()), true, &[p]).0, None);
+            if x0 > 0 {
+                assert_eq!(find(&[&line], (0, x0 - 1), true, &[p]).0, None);
+            }
+            // No such file: no link.
+            assert_eq!(find(&[&line], (0, x0), true, &[]).0, None);
+        }
+        // Mixed slashes and any case.
+        let p = r"d:/shots\A.WebP";
+        assert_eq!(find(&[p], (0, 3), true, &[p]).0.unwrap().2, p);
+        // Mac and Linux.
+        let p = "/Users/me/a b.png";
+        let line = "open '/Users/me/a b.png', then";
+        assert_eq!(
+            find(&[line], (0, 16), false, &[p]).0,
+            Some((6, 23, p.into()))
+        );
+        // Not images, and names that only begin like one: nothing is asked.
+        for line in [
+            r"C:\a\notes.txt",
+            r"C:\a\x.png.bak",
+            r"C:\a\x.pngs",
+            r"C:\a.png\x",
+            r"C:\a\x.png-old",
+        ] {
+            assert!(find(&[line], (0, 4), true, &[]).1.is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn image_path_spaces_are_settled_by_the_file() {
+        let line = r"C:\my shots\a.png copy.png and C:\b.png";
+        let long = r"C:\my shots\a.png copy.png";
+        let short = r"C:\my shots\a.png";
+        let b = r"C:\b.png";
+        let hit = |x, files: &[&str]| find(&[line], (0, x), true, files).0;
+        assert_eq!(hit(4, &[long]), Some((0, 26, long.into())));
+        // The nearest end that exists wins.
+        assert_eq!(hit(4, &[short, long]), Some((0, 17, short.into())));
+        assert_eq!(hit(33, &[long, b]), Some((31, 39, b.into())));
+        assert_eq!(hit(28, &[long, b]), None);
+    }
+
+    #[test]
+    fn image_path_columns_are_cells() {
+        // Each kana is two cells, in front of the path and in it.
+        let p = r"C:\パス\絵.png";
+        let line = format!("画像は{p}を見て");
+        let want = Some((6, 20, p.to_string()));
+        for x in [6, 9, 10, 14, 19] {
+            assert_eq!(find(&[&line], (0, x), true, &[p]).0, want, "at {x}");
+        }
+        assert_eq!(find(&[&line], (0, 5), true, &[p]).0, None);
+        assert_eq!(find(&[&line], (0, 20), true, &[p]).0, None);
+        // A row that ends in the middle of the path, on a wide character.
+        let rows = [r"C:\パ", r"  ス\絵.png"];
+        let hit = |at| find(&rows, at, true, &[p]).0;
+        assert_eq!(hit((0, 4)), Some((0, 5, p.to_string())));
+        assert_eq!(hit((1, 2)), Some((2, 11, p.to_string())));
+    }
+
+    #[test]
+    fn image_path_wrapped_over_rows() {
+        let p = r"C:\Users\me\projects\_ref\shots\dock-wide.jpg";
+        let two = [
+            r"  see C:\Users\me\projects\_re",
+            r"    f\shots\dock-wide.jpg. Then",
+        ];
+        let hit = |at| find(&two, at, true, &[p]).0;
+        assert_eq!(hit((0, 10)), Some((6, 30, p.to_string())));
+        assert_eq!(hit((1, 4)), Some((4, 25, p.to_string())));
+        // Not the indent, nor the text after it.
+        assert_eq!(hit((1, 2)), None);
+        assert_eq!(hit((1, 26)), None);
+        // Three rows, in a box, from each of them.
+        let three = [
+            r"│ C:\Users\me\               │",
+            r"│   projects\_               │",
+            r"│   ref\shots\dock-wide.jpg  │",
+        ];
+        for (row, x0, x1) in [(0, 2, 14), (1, 4, 14), (2, 4, 27)] {
+            let want = Some((x0, x1, p.to_string()));
+            assert_eq!(find(&three, (row, x0), true, &[p]).0, want, "row {row}");
+        }
+        // Wrapped at a space in the name; Mac and Linux too.
+        let p = "/tmp/my shots/a b.png";
+        let rows = ["● /tmp/my     ", "  shots/a", "  b.png"];
+        let hit = |at, files: &[&str]| find(&rows, at, false, files).0;
+        assert_eq!(hit((0, 3), &[p]), Some((2, 9, p.into())));
+        assert_eq!(hit((1, 3), &[p]), Some((2, 9, p.into())));
+        assert_eq!(hit((2, 3), &[p]), Some((2, 7, p.into())));
+        // Rows that join to no file stay text.
+        assert_eq!(hit((1, 3), &[]), None);
+    }
+
+    #[test]
+    fn network_and_device_paths_are_never_asked_about() {
+        for path in [
+            r"\\server\share\a.png",
+            r"//server/share/a.png",
+            r"\\?\C:\a.png",
+            r"\\.\C:\a.png",
+            r"//?/C:/a.png",
+            r"\\?\UNC\server\share\a.png",
+            r"\\server\C:\a.png",
+            "file://server/share/a.png",
+        ] {
+            for windows in [true, false] {
+                assert!(!local_path(path, windows), "{path}");
+                for line in [path.to_string(), format!("see `{path}`")] {
+                    for x in 0..line.len() {
+                        let (hit, asked) = find(&[&line], (0, x), windows, &[]);
+                        assert!(hit.is_none() && asked.is_empty(), "{line}: {asked:?}");
+                    }
+                }
+            }
+        }
+        // Relative paths, streams, patterns and URLs are not asked about.
+        for (path, windows) in [
+            (r"C:a.png", true),
+            (r"C:\a.txt:b.png", true),
+            (r"C:\*.png", true),
+            (r".\shots\a.png", true),
+            ("./shots/a.png", false),
+            ("~/shots/a.png", false),
+            ("shots/a.png", false),
+            ("host:/shots/a.png", false),
+            ("https://x.y/a.png", false),
+        ] {
+            for x in 0..path.len() {
+                assert!(find(&[path], (0, x), windows, &[]).1.is_empty(), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn image_path_checks_are_bounded() {
+        let line = format!("C:\\a{}", " b.png".repeat(100));
+        let (hit, asked) = find(&[&line, &line, &line], (1, 5), true, &[]);
+        assert_eq!((hit, asked.len()), (None, PATH_CHECKS));
+    }
+
+    #[test]
+    fn file_urls_round_trip() {
+        assert_eq!(
+            file_url(r"C:\my shots\100%#1.png", true),
+            "file:///C:/my%20shots/100%25%231.png"
+        );
+        for (p, windows) in [
+            (r"C:\my shots\絵 & (1)+%20;#.png", true),
+            ("/tmp/a b/絵?#%41\\x.png", false),
+        ] {
+            let want = if windows {
+                p.replace('\\', "/")
+            } else {
+                p.to_string()
+            };
+            let url = file_url(p, windows);
+            assert!(url.is_ascii() && openable(&url));
+            assert_eq!(file_url_path(&url), Some(want));
+        }
     }
 
     #[test]

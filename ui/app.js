@@ -21,7 +21,7 @@ import { Settings, announce } from "./settings.js"
 import { loadAppearance, zoom } from "./appearance.js"
 import { hostToast } from "./host_toast.js"
 import { complete, ghostSuffix, DirCache, PENDING } from "./complete.js"
-import { closeLarge } from "./images.js"
+import { closeLarge, isImageFile, openImageFile } from "./images.js"
 import { cleanTitle } from "./activity_state.js"
 import { tabTitle, stickyAt, windowTitle, zoomCycle, MAX_TABS, MAX_PANES } from "./view/tab_rules.js"
 import { confirm, isOpen as confirmOpen } from "./confirm.js"
@@ -416,8 +416,13 @@ function paneHost(p) {
     link: (col, row) => (p.id ? invoke("pane_link", { id: p.id, col, row }) : Promise.resolve(null)),
     // rszDryOpen: the selftest's hook (selftest.js), so a test click opens nothing.
     openUrl: (url) => {
-      if (window.rszDryOpen) window.rszDryOpen(url)
-      else invoke("open_url", { url }).then((note) => toast(note || "opened link"), (err) => console.warn(err))
+      if (window.rszDryOpen) return void window.rszDryOpen(url)
+      const openLink = (failed) => invoke("open_url", { url }).then((note) => toast(note || "opened link"), (err) => {
+        console.warn(err)
+        if (failed) toast(failed, 3000)
+      })
+      if (isImageFile(url)) openImageFile(url, { invoke, openLink, say: (line) => toast(line, 3000) })
+      else openLink()
     },
     keyFilter: keyFilter(p, {
       isMac, shortcut, closeLarge,
@@ -1662,8 +1667,8 @@ async function paste(pane = focused) {
 }
 // Short status ("split right", "renamed") as an Astryx Toast
 // (chrome/Toasts.jsx); each one replaces the last, and it goes quickly.
-function toast(text) {
-  showToast({ body: text, uniqueID: "status", collisionBehavior: "overwrite", autoHideDuration: 900 })
+function toast(text, ms = 900) {
+  showToast({ body: text, uniqueID: "status", collisionBehavior: "overwrite", autoHideDuration: ms })
 }
 
 // macOS: the Edit menu's Copy and Paste are ours (app/src/main.rs

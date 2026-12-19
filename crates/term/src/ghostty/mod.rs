@@ -1799,6 +1799,24 @@ impl Engine for Ghostty {
             })
     }
 
+    fn row_cells(&self, from: u16, to: u16) -> Vec<Vec<String>> {
+        let cell = |x: u16, y: u16| {
+            let mut s = String::new();
+            let Some(r) = self.grid_ref(GHOSTTY_POINT_TAG_VIEWPORT, x, y as u32) else {
+                return " ".to_string();
+            };
+            // The spacer at a row's end, before a wide character that wrapped.
+            if !Self::cell_text(&r, &mut s) && Self::cell_wide(&r) == GHOSTTY_CELL_WIDE_SPACER_HEAD
+            {
+                s.push(' ');
+            }
+            s
+        };
+        (from..to.min(self.shared.rows))
+            .map(|y| (0..self.shared.cols).map(|x| cell(x, y)).collect())
+            .collect()
+    }
+
     fn mouse_report(&self, ev: MouseEvent) -> Option<Vec<u8>> {
         let (click, drag, motion) = self.mouse_tracking();
         let modes = MouseModes {

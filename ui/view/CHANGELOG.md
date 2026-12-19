@@ -3,6 +3,12 @@
 Each section is one release, `view-v<version>`. `scripts/release/view.sh`
 puts the section for the version being released into the release notes.
 
+## Unreleased
+
+New for hosts:
+- **Image paths are links.** With an `rsz-term` from the same suzuri, `host.link` also answers for the absolute path of an image file in the text (png, jpg, jpeg, gif, webp), on every row the path is wrapped over, in full-screen programs too. The link's `url` is the file's `file:///` URL. Web links and OSC 8 links come first, as before. `Pane::link_at` now reads the disk for this: call it off the UI thread.
+- **`openLargeImage({ bitmap, path, name }, doc?)`.** The large view a click on an inline image opens, for a host that shows an image file from `openUrl` itself. `rsz_term::images::read_local_image` reads the file and refuses network paths.
+
 ## 0.4.0
 
 Changes since 0.3.1 (view-v0.3.1, 2026-11-24).

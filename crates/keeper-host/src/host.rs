@@ -260,6 +260,10 @@ impl Host {
         if viewer && let Some(p) = self.pane.get() {
             p.redraw();
         }
+        // Looking for a link reads the disk (an image file's path): on a
+        // thread of its own, made at the first one, so that keys, acks and
+        // the rest never wait for it.
+        let mut links: Option<std::sync::mpsc::Sender<Value>> = None;
         while let Ok((kind, body)) = wire::read(&mut stream) {
             let Some(p) = self.pane.get() else { continue };
             match kind {
@@ -280,19 +284,40 @@ impl Host {
                         h["cols"] = v["cols"].clone();
                         h["rows"] = v["rows"].clone();
                     }
-                    if let Some(ans) = handle(p, &v)
-                        && let Some(q) = v["q"].as_u64()
-                    {
-                        let _ = tx.try_send(Arc::new(wire::encode_json(
-                            &json!({ "t": "r", "q": q, "v": ans }),
-                        )));
+                    if v["t"] == "link" {
+                        let to = links.get_or_insert_with(|| {
+                            let (to, asked) = std::sync::mpsc::channel::<Value>();
+                            let (host, tx) = (self.clone(), tx.clone());
+                            std::thread::spawn(move || {
+                                for v in asked {
+                                    if let Some(p) = host.pane.get() {
+                                        answer(p, &v, &tx);
+                                    }
+                                }
+                            });
+                            to
+                        });
+                        let _ = to.send(v);
+                        continue;
                     }
+                    answer(p, &v, &tx);
                 }
                 _ => {}
             }
         }
         let mut hub = self.hub.lock();
         hub.clients.retain(|c| c.n != me);
+    }
+}
+
+/// Act on one client message, and send the answer when it is a request.
+fn answer(p: &Pane, v: &Value, tx: &std::sync::mpsc::SyncSender<Arc<Vec<u8>>>) {
+    if let Some(ans) = handle(p, v)
+        && let Some(q) = v["q"].as_u64()
+    {
+        let _ = tx.try_send(Arc::new(wire::encode_json(
+            &json!({ "t": "r", "q": q, "v": ans }),
+        )));
     }
 }
 

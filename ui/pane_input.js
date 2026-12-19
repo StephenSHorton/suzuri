@@ -16,7 +16,12 @@ import { M_ALT_SCREEN } from "./view/frame.js"
 //   closeLarge() -> bool,
 //   now() -> ms (performance.now), copyOrInterrupt?()}
 export function keyFilter(pane, env) {
+  // Escape is down since it closed a large image: its repeats are not the
+  // program's, where one would stop Claude's turn.
+  let held = false
   return (e) => {
+    if (held && e.key === "Escape" && e.repeat) { e.preventDefault(); return true }
+    held = false
     // The clipboard chords came first and stay the view's, except Ctrl+C
     // with a selection: suzuri copies, and when there was nothing to copy
     // sends ^C to the pane focused by then (env.copyOrInterrupt).
@@ -28,7 +33,7 @@ export function keyFilter(pane, env) {
     }
     if (clip) return false
     // Escape closes a large image, whichever pane opened it.
-    if (e.key === "Escape" && env.closeLarge()) { e.preventDefault(); return true }
+    if (e.key === "Escape" && env.closeLarge()) { held = true; e.preventDefault(); return true }
     const sc = env.shortcut(e, env.isMac)
     if (sc) { e.preventDefault(); env.run(sc.id, sc.arg); return true }
     // At the prompt the bar has every other key, taken or not.
