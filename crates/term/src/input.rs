@@ -251,6 +251,245 @@ pub fn file_url(path: &str, windows: bool) -> String {
     out
 }
 
+/// How many rows above and below the pointed one a URL is followed over.
+const URL_REACH: usize = 40;
+
+/// One row's text, or that of one table cell or box on it: the columns
+/// lo..hi it may fill, and from..to where its text is.
+struct Run {
+    line: Vec<char>,
+    lo: usize,
+    hi: usize,
+    from: usize,
+    to: usize,
+    /// The terminal has it that the row above wrapped onto this one. Through
+    /// ConPTY it says so of rows a full-screen program drew, too.
+    soft: bool,
+}
+
+impl Run {
+    /// The run of a row at columns lo..hi; None when it is blank, or when the
+    /// borders there are not the same.
+    fn new((line, soft): (Vec<char>, bool), lo: usize, hi: usize) -> Option<Run> {
+        let border = |x: usize| line.get(x).is_some_and(|&c| is_border(c));
+        let bounded = (lo == 0 || border(lo - 1))
+            && (hi >= line.len() || border(hi))
+            && !(lo..hi).any(border);
+        let text = |x: &usize| {
+            line.get(*x)
+                .is_some_and(|&c| c == '\0' || !c.is_whitespace())
+        };
+        let from = (lo..hi).find(text).filter(|_| bounded)?;
+        let to = (lo..hi).rev().find(text)? + 1;
+        Some(Run {
+            line,
+            lo,
+            hi,
+            from,
+            to,
+            soft,
+        })
+    }
+
+    /// Whether this run is between borders.
+    fn boxed(&self) -> bool {
+        self.lo > 0 || self.hi < self.line.len()
+    }
+
+    /// The other cells of a table's row: whether each has text, left to right.
+    fn others(&self) -> Vec<bool> {
+        let borders: Vec<usize> = (0..self.line.len())
+            .filter(|&x| is_border(self.line[x]))
+            .collect();
+        borders
+            .windows(2)
+            .filter(|w| w[0] + 1 != self.lo)
+            .map(|w| self.line[w[0] + 1..w[1]].iter().any(|c| !c.is_whitespace()))
+            .collect()
+    }
+
+    /// Whether `next` can be more of the same table row: another of its cells
+    /// is empty. A table's widest cell is always full, so being full says
+    /// nothing there. True outside a table.
+    fn same_row(&self, next: &Run) -> bool {
+        !self.boxed() || next.others().contains(&false)
+    }
+
+    /// Where the last word starts.
+    fn last_word(&self) -> usize {
+        let blank = |x: &usize| self.line[*x] != '\0' && self.line[*x].is_whitespace();
+        (self.from..self.to)
+            .rev()
+            .find(blank)
+            .map_or(self.from, |x| x + 1)
+    }
+
+    /// Whether a URL at the end of this run may go on in `next`, the run
+    /// under it. The terminal fills a row to its last column and goes on at
+    /// the first. A program that breaks its lines (Claude Code) may stop up
+    /// to two columns short, but then it indents the next row, and no
+    /// further than the word it broke.
+    fn goes_on_in(&self, next: &Run) -> bool {
+        if !url_char(self.line[self.to - 1]) || !url_char(next.line[next.from]) {
+            return false;
+        }
+        let word: String = next.line[next.from..next.to]
+            .iter()
+            .take_while(|c| !c.is_whitespace())
+            .collect();
+        // A list's number, unless it can be the end of one in the URL.
+        let number = word.trim_end_matches(['.', ')']);
+        let above = &self.line[self.last_word()..self.to];
+        let open = above.iter().filter(|c| **c == '(').count()
+            > above.iter().filter(|c| **c == ')').count();
+        let listed = number.len() < word.len()
+            && number.chars().all(|c| c.is_ascii_digit())
+            && next.from + word.chars().count() < next.to
+            && !open
+            && !self.line[self.to - 1].is_ascii_digit();
+        let bullet = matches!(word.as_str(), "-" | "*" | "+" | "•") || listed;
+        let first = next.line[next.from];
+        let rule = ('\u{2500}'..='\u{259f}').contains(&first)
+            || ("-=_*~#".contains(first) && word.chars().take_while(|c| *c == first).count() >= 3);
+        let lower = word.to_ascii_lowercase();
+        let another = ["http://", "https://", "www."]
+            .iter()
+            .any(|s| lower.starts_with(s));
+        if another || rule {
+            return false;
+        }
+        if self.wraps_to(next) {
+            return true;
+        }
+        // Only the terminal goes on at the first column, and it marks that.
+        if next.from == 0 || !self.same_row(next) {
+            return false;
+        }
+        self.to + 2 >= self.hi && next.from <= self.last_word() && !bullet
+    }
+
+    /// Whether the terminal itself wrapped this run's text onto `next`.
+    fn wraps_to(&self, next: &Run) -> bool {
+        next.soft && next.from == 0 && self.to == self.line.len()
+    }
+}
+
+fn is_border(c: char) -> bool {
+    matches!(c, '│' | '┃' | '║')
+}
+
+/// The URL at (`row`, `col`), whole when it is wrapped over several rows, with
+/// its columns on that row. `rows` is how many there are; `get` reads one: a
+/// char per cell, as [`find_urls`] takes it, and whether the terminal wrapped
+/// the row above onto it.
+pub fn find_url_at(
+    rows: usize,
+    col: usize,
+    row: usize,
+    get: &mut dyn FnMut(usize) -> (Vec<char>, bool),
+) -> Option<UrlSpan> {
+    let (line, soft) = get(row);
+    if col >= line.len() {
+        return None;
+    }
+    if is_border(line[col]) {
+        return None;
+    }
+    let lo = (0..col)
+        .rev()
+        .find(|&x| is_border(line[x]))
+        .map_or(0, |x| x + 1);
+    let hi = (col..line.len())
+        .find(|&x| is_border(line[x]))
+        .unwrap_or(line.len());
+    let run = |row: (Vec<char>, bool)| Run::new(row, lo, hi);
+    let mut runs = vec![(row, run((line, soft))?)];
+    let mut below = (row + 1 < rows).then(|| get(row + 1));
+    while let Some(y) = runs[0].0.checked_sub(1).filter(|y| row - y <= URL_REACH) {
+        let Some(up) = run(get(y)).filter(|up| up.goes_on_in(&runs[0].1)) else {
+            break;
+        };
+        runs.insert(0, (y, up));
+    }
+    while let Some(next) = below.take().and_then(run) {
+        let (y, last) = runs.last().unwrap();
+        if !last.goes_on_in(&next) {
+            break;
+        }
+        let y = y + 1;
+        runs.push((y, next));
+        below = (y + 1 < rows && y - row < URL_REACH).then(|| get(y + 1));
+    }
+    // Every row of a broken word is filled as far as the one before it: a
+    // shorter one is its end, and what is under that is other text.
+    let ends = |runs: &[(usize, Run)], i: usize| {
+        let (up, r) = (&runs[i - 1].1, &runs[i].1);
+        r.last_word() == r.from && r.to < up.to && !runs[i].1.wraps_to(&runs[i + 1].1)
+    };
+    while let Some(i) = (1..runs.len().saturating_sub(1)).find(|&i| ends(&runs, i)) {
+        if row <= runs[i].0 {
+            runs.truncate(i + 1);
+        } else {
+            runs.drain(..=i);
+        }
+    }
+    let hit = |runs: &[(usize, Run)]| {
+        let mut text = Vec::new();
+        let mut cells = Vec::new();
+        // Where each row after the first begins, with the room the row above
+        // gave a word, and whether the terminal wrapped it.
+        let mut seams = Vec::new();
+        for (i, (y, r)) in runs.iter().enumerate() {
+            if i > 0 {
+                let up = &runs[i - 1].1;
+                seams.push((i, text.len(), up.to.saturating_sub(r.from), up.wraps_to(r)));
+            }
+            text.extend_from_slice(&r.line[r.from..r.to]);
+            cells.extend((r.from..r.to).map(|x| (*y, x)));
+        }
+        let at = cells.iter().position(|&c| c == (row, col))?;
+        let u = find_urls(&text)
+            .into_iter()
+            .find(|u| (u.x0..u.x1).contains(&at))?;
+        // A program breaks only a word too long for a row of its own; one
+        // that would fit just ends here, and the next row is other text.
+        let blank = |c: &char| *c != '\0' && c.is_whitespace();
+        let start = text[..u.x0].iter().rposition(blank).map_or(0, |i| i + 1);
+        let end = text[u.x1..]
+            .iter()
+            .position(blank)
+            .map_or(text.len(), |i| u.x1 + i);
+        seams.retain(|s| u.x0 < s.1 && s.1 < u.x1);
+        if !seams
+            .iter()
+            .all(|&(_, _, room, soft)| soft || end - start > room)
+        {
+            return None;
+        }
+        // In a table the rows under the first have a cell empty that it has text in.
+        if let (Some(first), Some(last)) = (seams.first(), seams.last()) {
+            let top = &runs[first.0 - 1].1;
+            let mut kept = top.others();
+            for (_, r) in &runs[first.0..=last.0] {
+                for (k, more) in kept.iter_mut().zip(r.others()) {
+                    *k &= !more;
+                }
+            }
+            if top.boxed() && !kept.contains(&true) {
+                return None;
+            }
+        }
+        let here = || cells[u.x0..u.x1].iter().filter(|c| c.0 == row);
+        Some(UrlSpan {
+            x0: here().next()?.1,
+            x1: here().next_back()?.1 + 1,
+            url: u.url,
+        })
+    };
+    let only = runs.iter().position(|r| r.0 == row)?;
+    hit(&runs).or_else(|| hit(&runs[only..=only]))
+}
+
 /// The image files a path in the text may name.
 pub const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -847,6 +1086,282 @@ mod tests {
         let hit = |at| find(&rows, at, true, &[p]).0;
         assert_eq!(hit((0, 4)), Some((0, 5, p.to_string())));
         assert_eq!(hit((1, 2)), Some((2, 11, p.to_string())));
+    }
+
+    /// The URL at `at` (row, col) of `rows`, in a pane `cols` wide; `soft` are
+    /// the rows the terminal wrapped the one above onto.
+    fn url_at(rows: &[&str], cols: usize, soft: &[usize], at: (usize, usize)) -> Option<UrlSpan> {
+        let mut get = |y: usize| {
+            let mut line: Vec<char> = rows[y].chars().collect();
+            assert!(line.len() <= cols, "{}", rows[y]);
+            line.resize(cols, ' ');
+            (line, soft.contains(&y))
+        };
+        find_url_at(rows.len(), at.1, at.0, &mut get)
+    }
+
+    /// Every row of a wrapped URL gives all of it, with that row's columns.
+    #[track_caller]
+    fn whole(
+        rows: &[&str],
+        cols: usize,
+        soft: &[usize],
+        url: &str,
+        spans: &[(usize, usize, usize)],
+    ) {
+        for &(row, x0, x1) in spans {
+            let want = Some(UrlSpan {
+                x0,
+                x1,
+                url: url.into(),
+            });
+            assert_eq!(
+                url_at(rows, cols, soft, (row, x0)),
+                want,
+                "row {row}, first"
+            );
+            assert_eq!(
+                url_at(rows, cols, soft, (row, x1 - 1)),
+                want,
+                "row {row}, last"
+            );
+            assert_ne!(
+                url_at(rows, cols, soft, (row, x1)),
+                want,
+                "row {row}, after"
+            );
+        }
+    }
+
+    /// As Claude Code 2.1.353 printed it at 60 columns.
+    #[test]
+    fn a_url_a_program_broke_is_whole_on_every_row() {
+        let rows = [
+            "● 1. See https://example.com/some/really/long/path/that-goes",
+            "     -on/and-on/with/many/segments/index.html?alpha=12345678",
+            "     90&beta=abcdefghij#frag and more words after it.",
+            "  - https://example.com/another/long/path/which-should/wrap/",
+            "    over/two/rows/in/a/narrow/pane/abcdefghijklmnopqrstuvwxy",
+            "    z",
+            "    the sentence: short link https://example.com/short then",
+            "    words that wrap along here",
+        ];
+        whole(
+            &rows,
+            60,
+            &[],
+            "https://example.com/some/really/long/path/that-goes-on/and-on/with/many/segments/index.html?alpha=1234567890&beta=abcdefghij#frag",
+            &[(0, 9, 60), (1, 5, 60), (2, 5, 28)],
+        );
+        whole(
+            &rows,
+            60,
+            &[],
+            "https://example.com/another/long/path/which-should/wrap/over/two/rows/in/a/narrow/pane/abcdefghijklmnopqrstuvwxyz",
+            &[(3, 4, 60), (4, 4, 60), (5, 4, 5)],
+        );
+        whole(&rows, 60, &[], "https://example.com/short", &[(6, 29, 54)]);
+        assert_eq!(url_at(&rows, 60, &[], (2, 32)), None);
+        assert_eq!(url_at(&rows, 60, &[], (7, 5)), None);
+        // The person's own message stops one column short.
+        let rows = [
+            "  code block, no tools: 1) See https://example.com/some/rea",
+            "  lly/long/path/that-goes-on/and-on/with/many/segments/inde",
+            "  x.html?alpha=1234567890&beta=abcdefghij#frag and more",
+        ];
+        whole(
+            &rows,
+            60,
+            &[],
+            "https://example.com/some/really/long/path/that-goes-on/and-on/with/many/segments/index.html?alpha=1234567890&beta=abcdefghij#frag",
+            &[(0, 31, 59), (1, 2, 59), (2, 2, 46)],
+        );
+    }
+
+    /// Two columns short, when another word is on the row before it (at 70).
+    #[test]
+    fn a_url_a_program_broke_two_columns_short_is_whole() {
+        let rows = [
+            "  many/segments/index.html?alpha=1234567890&beta=abcdefghij#frag then",
+            "  (https://github.com/StephenSHorton/suzuri/releases/download/view-v",
+            "  0.4.0/suzuri-view-0.4.0.tgz) and words",
+        ];
+        let url = "https://github.com/StephenSHorton/suzuri/releases/download/view-v0.4.0/suzuri-view-0.4.0.tgz";
+        whole(&rows, 70, &[], url, &[(1, 3, 68), (2, 2, 29)]);
+    }
+
+    /// A URL that only ends at the edge is not joined to what is under it.
+    #[test]
+    fn a_url_that_ends_at_the_edge_stays_its_own() {
+        let url = "https://example.com/a";
+        for next in ["and more words", "https://example.com/b", "  b", ""] {
+            whole(
+                &["see https://example.com/a", next],
+                25,
+                &[],
+                url,
+                &[(0, 4, 25)],
+            );
+            assert_eq!(
+                url_at(&["see https://example.com/a", next], 25, &[], (1, 3))
+                    .map(|u| u.url)
+                    .as_deref(),
+                next.starts_with("http").then_some("https://example.com/b")
+            );
+        }
+        let long = "https://example.com/a/b/c";
+        for next in [
+            "- next",
+            "2. next",
+            "* next",
+            "www.example.com",
+            "       x",
+            "(x)",
+        ] {
+            whole(&[long, next], 25, &[], long, &[(0, 0, 25)]);
+        }
+        // Two columns short: the program had room for more.
+        whole(&[long, "more"], 27, &[], long, &[(0, 0, 25)]);
+    }
+
+    /// The terminal's own wraps are followed however short the URL is.
+    #[test]
+    fn a_url_the_terminal_wrapped_is_whole_on_every_row() {
+        let rows = ["$ open https://a.io", "/b/c now", "next"];
+        whole(
+            &rows,
+            19,
+            &[1],
+            "https://a.io/b/c",
+            &[(0, 7, 19), (1, 0, 4)],
+        );
+        // Not marked as wrapped: two lines.
+        whole(&rows, 19, &[], "https://a.io", &[(0, 7, 19)]);
+        // A blank at the edge ends it.
+        let rows = ["$ open https://a.io/longer", "now"];
+        whole(&rows, 27, &[1], "https://a.io/longer", &[(0, 7, 26)]);
+        // A mark on a row a program drew changes nothing.
+        let rows = ["  see https://example.com/a", "  bcd/efghijklmnop and"];
+        whole(
+            &rows,
+            28,
+            &[1],
+            "https://example.com/abcd/efghijklmnop",
+            &[(0, 6, 27), (1, 2, 18)],
+        );
+    }
+
+    #[test]
+    fn a_url_wrapped_in_a_table_cell_stays_in_its_column() {
+        let rows = [
+            "┌───────┬────────────────────┬──────┐",
+            "│ Alpha │ https://example.co │ note │",
+            "│       │ m/a/long/path?x=1  │ more │",
+            "├───────┼────────────────────┼──────┤",
+        ];
+        whole(
+            &rows,
+            37,
+            &[],
+            "https://example.com/a/long/path?x=1",
+            &[(1, 10, 28), (2, 10, 27)],
+        );
+        assert_eq!(url_at(&rows, 37, &[], (1, 8)), None);
+        assert_eq!(url_at(&rows, 37, &[], (2, 32)), None);
+    }
+
+    /// What is under a URL that ends at the edge, or fills its cell, is not
+    /// taken for more of it.
+    #[test]
+    fn what_is_under_a_url_is_not_part_of_it() {
+        let rows = [
+            "│ name     │ nushell                            │",
+            "│ homepage │ https://github.com/nushell/nushell │",
+            "│ license  │ MIT                                │",
+        ];
+        let url = "https://github.com/nushell/nushell";
+        whole(&rows, 49, &[], url, &[(1, 13, 47)]);
+        // A column that is empty all the way down says nothing.
+        let rows = ["│   │ https://a.io/b │", "│   │ c              │"];
+        whole(&rows, 22, &[], "https://a.io/b", &[(0, 6, 20)]);
+        let rule = "─".repeat(50);
+        let url = "https://example.com/guide";
+        for next in [
+            rule.as_str(),
+            "  ------",
+            "  =====  3 passed",
+            "done",
+            "  ████",
+        ] {
+            let rows = ["  Read more at the docs: https://example.com/guide", next];
+            whole(&rows, 50, &[], url, &[(0, 25, 50)]);
+        }
+        // Two URLs on two rows, though the terminal has it as a wrap.
+        let rows = ["https://example.com/a", "https://example.com/b"];
+        whole(&rows, 21, &[1], "https://example.com/a", &[(0, 0, 21)]);
+    }
+
+    /// The last piece of a wrapped URL is often only letters.
+    #[test]
+    fn a_url_ending_in_letters_is_whole() {
+        let url = "https://github.com/StephenSHorton/suzuri";
+        let rows = ["  https://github.com/StephenSHorton/suz", "  uri and more"];
+        whole(&rows, 39, &[], url, &[(0, 2, 39), (1, 2, 5)]);
+        let rows = ["https://github.com/StephenSHorton/suz", "uri"];
+        whole(&rows, 37, &[1], url, &[(0, 0, 37), (1, 0, 3)]);
+    }
+
+    /// The last row of a broken one ends a column short of the rows above.
+    #[test]
+    fn a_word_under_a_wrapped_url_is_not_part_of_it() {
+        let url = "https://example.com/abcdefghij/klmnopqrst/uvwxyz0123456789/abcdef";
+        // Broken by a program, which indents, and by the terminal.
+        for (pad, soft) in [(2, &[][..]), (0, &[1][..])] {
+            let cols = pad + 33;
+            let indent = " ".repeat(pad);
+            let rows = [&url[..33], &url[33..], "more words"].map(|t| format!("{indent}{t}"));
+            let rows = [rows[0].as_str(), rows[1].as_str(), rows[2].as_str()];
+            for (row, end) in [(0, cols), (1, cols - 1)] {
+                for x in pad..end {
+                    let want = UrlSpan {
+                        x0: pad,
+                        x1: end,
+                        url: url.into(),
+                    };
+                    assert_eq!(url_at(&rows, cols, soft, (row, x)), Some(want));
+                }
+            }
+            for x in 0..cols {
+                assert_eq!(url_at(&rows, cols, soft, (2, x)), None, "{x}");
+            }
+        }
+    }
+
+    /// The end of a number is not a list's number.
+    #[test]
+    fn a_number_at_the_end_of_a_wrapped_url_is_part_of_it() {
+        let url = "https://github.com/StephenSHorton/suzuri/pull/2058";
+        for next in ["  58) and it is green.", "  58."] {
+            let rows = [
+                "  a (https://github.com/StephenSHorton/suzuri/pull/20",
+                next,
+            ];
+            whole(&rows, 53, &[], url, &[(0, 5, 53), (1, 2, 4)]);
+        }
+        let long = "  https://example.com/a/b/c";
+        whole(&[long, "  2. next"], 27, &[], long.trim(), &[(0, 2, 27)]);
+    }
+
+    /// Only so many rows are read, whatever is on the screen.
+    #[test]
+    fn a_url_is_followed_over_a_bounded_number_of_rows() {
+        let mut read = 0;
+        let hit = find_url_at(5000, 3, 2500, &mut |_| {
+            read += 1;
+            (vec!['a'; 20], true)
+        });
+        assert_eq!(hit, None);
+        assert!(read <= 2 * URL_REACH + 2, "{read}");
     }
 
     #[test]

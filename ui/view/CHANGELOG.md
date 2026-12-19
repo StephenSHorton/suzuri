@@ -7,6 +7,7 @@ puts the section for the version being released into the release notes.
 
 New for hosts:
 - **Image paths are links.** With an `rsz-term` from the same suzuri, `host.link` also answers for the absolute path of an image file in the text (png, jpg, jpeg, gif, webp), on every row the path is wrapped over, in full-screen programs too. The link's `url` is the file's `file:///` URL. Web links and OSC 8 links come first, as before. `Pane::link_at` now reads the disk for this: call it off the UI thread.
+- **A wrapped web address is one link.** With an `rsz-term` from the same suzuri, `host.link` gives the whole address on each row it is wrapped over, whether the terminal or a program such as Claude Code broke it. Before, the first row opened a cut address and the others nothing.
 - **`openLargeImage({ bitmap, path, name }, doc?)`.** The large view a click on an inline image opens, for a host that shows an image file from `openUrl` itself. `rsz_term::images::read_local_image` reads the file and refuses network paths.
 
 ## 0.4.0

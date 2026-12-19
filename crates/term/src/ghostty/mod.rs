@@ -1194,13 +1194,16 @@ impl Ghostty {
 
     /// A screen row is the soft-wrapped continuation of the row above.
     fn wraps_from_above(&self, y: u32) -> bool {
-        let Some(r) = self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, 0, y) else {
-            return false;
-        };
+        self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, 0, y)
+            .is_some_and(|r| Self::row_wraps(&r))
+    }
+
+    /// The same of the row `r` is on.
+    fn row_wraps(r: &GhosttyGridRef) -> bool {
         unsafe {
             let mut row: GhosttyRow = 0;
             let mut cont = false;
-            ghostty_grid_ref_row(&r, &mut row) == GHOSTTY_SUCCESS
+            ghostty_grid_ref_row(r, &mut row) == GHOSTTY_SUCCESS
                 && ghostty_row_get(
                     row,
                     GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
@@ -1777,26 +1780,27 @@ impl Engine for Ghostty {
                 osc8: true,
             });
         }
-        let line: Vec<char> = (0..cols)
-            .map(|x| match at(x) {
-                Some(r) => match Self::cell_wide(&r) {
-                    GHOSTTY_CELL_WIDE_SPACER_TAIL => '\0',
-                    GHOSTTY_CELL_WIDE_SPACER_HEAD => ' ',
-                    _ => Self::cell_char(&r).unwrap_or(' '),
-                },
-                None => ' ',
-            })
-            .collect();
-        input::find_urls(&line)
-            .into_iter()
-            .find(|u| (u.x0..u.x1).contains(&(col as usize)))
-            .map(|u| Link {
-                url: u.url,
-                row,
-                x0: u.x0 as u16,
-                x1: u.x1 as u16,
-                osc8: false,
-            })
+        let mut line = |y: usize| {
+            let at = |x: u16| self.grid_ref(GHOSTTY_POINT_TAG_VIEWPORT, x, y as u32);
+            let text = (0..cols)
+                .map(|x| match at(x) {
+                    Some(r) => match Self::cell_wide(&r) {
+                        // A wide character that did not fit goes on in the next row.
+                        GHOSTTY_CELL_WIDE_SPACER_TAIL | GHOSTTY_CELL_WIDE_SPACER_HEAD => '\0',
+                        _ => Self::cell_char(&r).unwrap_or(' '),
+                    },
+                    None => ' ',
+                })
+                .collect();
+            (text, at(0).is_some_and(|r| Self::row_wraps(&r)))
+        };
+        input::find_url_at(rows as usize, col as usize, row as usize, &mut line).map(|u| Link {
+            url: u.url,
+            row,
+            x0: u.x0 as u16,
+            x1: u.x1 as u16,
+            osc8: false,
+        })
     }
 
     fn row_cells(&self, from: u16, to: u16) -> Vec<Vec<String>> {

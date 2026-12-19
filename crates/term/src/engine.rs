@@ -504,6 +504,34 @@ mod tests {
                 }
 
                 #[test]
+                fn a_wrapped_url_is_one_link() {
+                    // The terminal wraps it itself, and on the screen a program drew.
+                    let mut e = fed(19, 4, 0, b"$ open https://a.io/b/c now");
+                    for (col, row, x0, x1) in [(8, 0, 7, 19), (2, 1, 0, 4)] {
+                        let l = e.link_at(col, row).unwrap();
+                        assert_eq!((l.url.as_str(), l.row, l.x0, l.x1), ("https://a.io/b/c", row, x0, x1));
+                    }
+                    assert_eq!(e.link_at(5, 1), None);
+                    e.feed(b"\x1b[2J\x1b[Hsee https://example\x1b[2;3H.com/long/path ok", &mut Vec::new());
+                    for (col, row, x0, x1) in [(4, 0, 4, 19), (2, 1, 2, 16)] {
+                        let l = e.link_at(col, row).unwrap();
+                        assert_eq!((l.url.as_str(), l.row, l.x0, l.x1), ("https://example.com/long/path", row, x0, x1));
+                    }
+                    // A wide character that does not fit leaves the last column empty.
+                    e.feed("\x1b[2J\x1b[Hhttps://a.io/abcde日本".as_bytes(), &mut Vec::new());
+                    for row in [0, 1] {
+                        let l = e.link_at(1, row).unwrap();
+                        assert_eq!(l.url, "https://a.io/abcde日本");
+                    }
+                    // A program's own link over two rows is whole on each already.
+                    e.feed(b"\x1b[2J\x1b[H\x1b]8;;https://b.io/whole\x1b\\https://b.io/short-text-here\x1b]8;;\x1b\\", &mut Vec::new());
+                    for row in [0, 1] {
+                        let l = e.link_at(2, row).unwrap();
+                        assert_eq!((l.url.as_str(), l.osc8), ("https://b.io/whole", true));
+                    }
+                }
+
+                #[test]
                 fn row_cells_keep_columns() {
                     let e = fed(6, 3, 0, "a絵e\u{301}\r\nb".as_bytes());
                     assert_eq!(
